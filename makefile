@@ -59,4 +59,4 @@ $(C_PROGS): %: src/%.c
 
 $(CPP_PROGS): %: src/%.cpp
 	@echo "\033[38;5;45m$@\033[0m"
-	$(CPP) -o $@ $< $(LDFLAGS)
+	$(CPP) $(CPPFLAGS) -o $@ $< $(LDFLAGS)
