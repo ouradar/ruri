@@ -294,8 +294,8 @@ void tx_worker(uhd::usrp::multi_usrp::sptr usrp,
     // Work in whole samples so pulse timing never drifts. Integer ticks are exact,
     // while k * prt in floating point accumulates error over a long run.
     const double rate = usrp->get_tx_rate();
-    const long long prt_samps = std::llround(prt * rate);
-    const size_t pulse_samps = std::max<size_t>(1, size_t(std::llfloor(pulse_width * rate)));
+    const long long prt_samps = std::floor(prt * rate);
+    const size_t pulse_samps = std::max<size_t>(1, size_t(std::floor(pulse_width * rate)));
 
     std::cout << boost::format("[%s] TX rate %f Msps, PRT %lld samples (%.3f us), pulse %u samples (%.3f us) on %u channels")
                  % NOW() % (rate / 1e6) % prt_samps % (prt_samps / rate * 1e6)
@@ -367,27 +367,26 @@ void tx_worker(uhd::usrp::multi_usrp::sptr usrp,
 void setup_gpio(uhd::usrp::multi_usrp::sptr usrp, const start_time_type& start_time)
 {
     const std::string bank = "FP0A";
-    const uint32_t pin     = 1u << 0;
+    const std::string src  = "RF0";
+    const uint32_t pins    = 0xFFF; // all 12 pins on the bank
 
-    // On the N310, each front-panel pin can be driven by the PS (ARM processor) or by
-    // one of the radios. Route data[0] to radio 0, whose ATR follows channels 0 and 1.
-    // Pin sources are listed per connector ("FP0"), not per radio ("FP0A").
     for (const auto& src_bank : usrp->get_gpio_src_banks()) {
         auto srcs = usrp->get_gpio_src(src_bank);
         std::cout << boost::format("[%s] GPIO %s available sources: %s")
                          % NOW() % src_bank
                          % boost::algorithm::join(usrp->get_gpio_srcs(src_bank), ", ")
+                  << " -> " << src
                   << std::endl;
-        srcs[0] = "RF0";
+        srcs[0] = src;
         usrp->set_gpio_src(src_bank, srcs);
     }
 
-    usrp->set_gpio_attr(bank, "CTRL", pin, 0xFFF); // All driven by the ATR logic
-    usrp->set_gpio_attr(bank, "DDR", pin, pin);    // 1 = output
-    usrp->set_gpio_attr(bank, "ATR_0X", 0, pin);   // idle: low
-    usrp->set_gpio_attr(bank, "ATR_RX", 0, pin);   // RX only (between pulses): low
-    usrp->set_gpio_attr(bank, "ATR_TX", pin, pin); // TX only: high
-    usrp->set_gpio_attr(bank, "ATR_XX", pin, pin); // TX + RX (during a pulse): high
+    usrp->set_gpio_attr(bank, "CTRL", pins, 0xFFF);  // All driven by the ATR logic
+    usrp->set_gpio_attr(bank, "DDR", pins, pins);    // 1 = output
+    usrp->set_gpio_attr(bank, "ATR_0X", 0, pins);    // idle: low
+    usrp->set_gpio_attr(bank, "ATR_RX", 0, pins);    // RX only (between pulses): low
+    usrp->set_gpio_attr(bank, "ATR_TX", pins, pins); // TX only: high
+    usrp->set_gpio_attr(bank, "ATR_XX", pins, pins); // TX + RX (during a pulse): high
 
     std::cout << boost::format("[%s] GPIO %s data[0] follows TX bursts (CTRL=0x%03x DDR=0x%03x)")
                      % NOW() % bank % usrp->get_gpio_attr(bank, "CTRL")
