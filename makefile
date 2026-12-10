@@ -31,21 +31,7 @@ endif
 C_PROGS = rx_samples_c tx_samples_c playground_c
 CPP_PROGS = benchmark_rate trxd gpio_pulse gpio
 
-# SRC_DIR = src
-# BIN_DIR = bin
-# CPP_SRCS = $(wildcard $(SRC_DIR)/*.cpp)
-# CPP_OBJS = $(CPP_SRCS:.cpp=.o)
-
 all: showinfo $(C_PROGS) $(CPP_PROGS)
-
-# # Link object files to create the binary
-# $(CPP_TARGET): $(CPP_OBJS)
-# 	@mkdir -p $(BIN_DIR)
-# 	$(CXX) $(CPP_OBJS) -o $(CPP_TARGET)
-
-# # Compile source files to object files
-# %.o: %.cpp
-# 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 clean:
 	@echo "\033[38;5;203mCleaning...\033[0m"
