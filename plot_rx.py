@@ -27,6 +27,7 @@ blib.useTheme("dark")
 def main():
     parser = argparse.ArgumentParser(description="Plot data/rx_samples.bin from trxd")
     parser.add_argument("file", nargs="?", default="data/rx_samples.bin", help="input file")
+    parser.add_argument("--verbose", "-v", action="count", default=0, help="increase verbosity")
     parser.add_argument("--pulse", type=int, default=2, help="pulse to show in the A-scope")
     parser.add_argument("-o", "--output", default=None, help="save figure to this file")
     args = parser.parse_args()
@@ -52,8 +53,10 @@ def main():
 
     n = np.arange(prt_samps)
     power_db = 20 * np.log10(np.abs(data) + 1e-12)  # dB full scale (1.0 = 0 dBFS)
+    phase_deg = np.degrees(np.angle(data))           # -180 to 180 deg
 
-    fig, axes = plt.subplots(3, num_channels, figsize=(6 * num_channels, 10),
+    # Pixels = inches x dpi, so 16 x 9 in at 100 dpi gives a 1600 x 900 canvas
+    fig, axes = plt.subplots(4, num_channels, figsize=(16, 9), dpi=100,
                              squeeze=False, constrained_layout=True)
     for c in range(num_channels):
         x = data[args.pulse, c]
@@ -78,8 +81,19 @@ def main():
         ax.set_ylabel("Power (dBFS)")
         ax.grid()
 
-        # Pulse vs time image of all pulses
+        # Pulse vs time image of the phase of all pulses. The phase wraps at
+        # +/-180 deg, so use a cyclic colormap: both ends are the same color.
         ax = axes[2, c]
+        im = ax.imshow(phase_deg[:, c], aspect="auto", origin="lower", cmap="twilight",
+                       extent=[0, prt_samps - 1, -0.5, num_pulses - 0.5],
+                       vmin=-180, vmax=180, interpolation='nearest')
+        ax.set_title(f"Ch {c}: Phase: All pulses")
+        ax.set_xlabel("Gate Index")
+        ax.set_ylabel("Pulse")
+        fig.colorbar(im, ax=ax, label="deg", ticks=np.arange(-180, 181, 90))
+
+        # Pulse vs time image of all pulses
+        ax = axes[3, c]
         im = ax.imshow(power_db[:, c], aspect="auto", origin="lower", cmap="viridis",
                        extent=[0, prt_samps - 1, -0.5, num_pulses - 0.5],
                        vmin=-100, vmax=0, interpolation='nearest')
@@ -89,7 +103,10 @@ def main():
         fig.colorbar(im, ax=ax, label="dBFS")
 
     if args.output:
-        fig.savefig(args.output, dpi=120)
+        # Save at the figure dpi (100) and without cropping, so the PNG is 1600 x 900
+        # whatever savefig.dpi or savefig.bbox the theme sets
+        # (bbox_inches=None would fall back to the theme; the full figure box does not)
+        fig.savefig(args.output, dpi="figure", bbox_inches=fig.bbox_inches)
         print(f"Saved {args.output}")
     else:
         plt.show()
