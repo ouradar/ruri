@@ -14,6 +14,7 @@
 #include <complex>
 #include <cstdlib>
 #include <iostream>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -56,6 +57,7 @@ void rx_worker(uhd::usrp::multi_usrp::sptr usrp,
     const uhd::time_spec_t t0,
     const size_t prt_samps,
     const size_t pulse_samps,
+    const size_t rx_delay_samps,
     std::atomic<bool>& want_active)
 {
     std::cout << boost::format("[%s] Creating the RX streamer...") % NOW() << std::endl;
@@ -79,20 +81,32 @@ void rx_worker(uhd::usrp::multi_usrp::sptr usrp,
                  % NOW() % (1.0e-6 * rate) % prt_samps % pulse_samps % num_channels % spb
               << std::endl;
 
+    // Range zero. A pulse starts at the radio at t0 + k * PRT, but its leakage into the
+    // receiver only shows up rx_delay_samps later in the RX stream: the DUC filter delay,
+    // the analog path, then the DDC filter delay on the way back. Both radios run on the
+    // same clock, so this delay is fixed. Gate 0 is therefore counted from
+    // t_rx = t0 + rx_delay_samps instead of t0. A whole number of samples keeps the
+    // stream's sample times on the same grid as the gates.
+    const uhd::time_spec_t t_rx = t0 + uhd::time_spec_t::from_ticks(int64_t(rx_delay_samps), rate);
+
     // 2D layout: num_channels x prt_samps, one contiguous block, channel-major.
     // Row c (channel c) starts at pulse[c * prt_samps]. Index 0 of each row is the
-    // sample taken at the moment the pulse leaves the antenna (range zero).
+    // sample taken rx_delay_samps after the burst starts, when the leakage of the pulse
+    // appears (range zero).
     std::vector<std::complex<float>> pulse(num_channels * prt_samps);
     std::vector<void*> buffs(num_channels);
 
-    // Start streaming at t0, the device time of the first TX pulse, so the RX sample
-    // count (tick) since t0 tells which pulse and which range gate each sample is.
+    // Start streaming at t_rx, so the RX sample count (tick) since t_rx tells which pulse
+    // and which range gate each sample is.
+    std::cout << boost::format("[%s] RX range zero is %u samples (%.3f us) after each burst start")
+                 % NOW() % rx_delay_samps % (rx_delay_samps / rate * 1e6)
+              << std::endl;
     uhd::stream_cmd_t cmd(uhd::stream_cmd_t::STREAM_MODE_START_CONTINUOUS);
-    cmd.time_spec  = t0;
+    cmd.time_spec  = t_rx;
     cmd.stream_now = false;
     rx_stream->issue_stream_cmd(cmd);
 
-    FILE* fid = fopen("rx_samples.bin", "wb");
+    FILE* fid = fopen("data/rx_samples.bin", "wb");
     if (fid == nullptr) {
         std::cerr << boost::format("[%s] Failed to open rx_samples.bin for writing") % NOW() << std::endl;
     }
@@ -100,15 +114,15 @@ void rx_worker(uhd::usrp::multi_usrp::sptr usrp,
 
     uhd::rx_metadata_t md;
     size_t offset         = 0;     // next sample position within the current pulse (column)
-    bool   complete       = true;  // false if the current pulse is missing samples
     size_t pulse_count    = 0;     // complete pulses received
     size_t dropped_count  = 0;     // pulses discarded because samples were lost
     size_t timeout_count  = 0;
     size_t overflow_count = 0;
     size_t num_rx_samps   = 0;
+    bool   complete       = true;  // false if the current pulse is missing samples
 
-    // The first samples arrive at t0, so the first recv() must wait at least that long
-    double timeout = (t0 - usrp->get_time_now()).get_real_secs() + 0.1;
+    // The first samples arrive at t_rx, so the first recv() must wait at least that long
+    double timeout = (t_rx - usrp->get_time_now()).get_real_secs() + 0.1;
 
     while (want_active) {
         // Receive straight into the pulse block, stopping at the end of the current pulse
@@ -151,11 +165,11 @@ void rx_worker(uhd::usrp::multi_usrp::sptr usrp,
         num_rx_samps += n;
 
         // Check that these samples landed where they belong. The device time stamp of the
-        // first sample gives its tick since t0, and tick % prt_samps is its range gate.
+        // first sample gives its tick since t_rx, and tick % prt_samps is its range gate.
         if (md.has_time_spec) {
-            // to_ticks() returns a signed count. RX starts streaming at t0, so it is never
-            // negative here.
-            const int64_t tick = (md.time_spec - t0).to_ticks(rate);
+            // to_ticks() returns a signed count. RX starts streaming at t_rx, so it is
+            // never negative here.
+            const int64_t tick = (md.time_spec - t_rx).to_ticks(rate);
             const size_t  pos  = size_t(tick % prt_samps);
             if (pos != offset) {
                 // Out of step (after an overflow): drop this pulse and resume at the
@@ -185,7 +199,16 @@ void rx_worker(uhd::usrp::multi_usrp::sptr usrp,
             complete = true;
             continue;
         }
+        // Write the first few pulses to a file for later analysis
         if (fid && pulse_count < max_pulses_to_write) {
+            if (pulse_count == 0) {
+                // write a header with the number of channels and samples per pulse
+                std::cout << boost::format("[%s] Writing %u pulses (%u x %u) to rx_samples.bin")
+                             % NOW() % max_pulses_to_write % num_channels % prt_samps
+                          << std::endl;
+                fwrite(&num_channels, sizeof(num_channels), 1, fid);
+                fwrite(&prt_samps, sizeof(prt_samps), 1, fid);
+            }
             fwrite(pulse.data(), sizeof(std::complex<float>), pulse.size(), fid);
             std::cout << boost::format("[%s] Wrote pulse %u (%u x %u) to rx_samples.bin")
                          % NOW() % pulse_count % num_channels % prt_samps
@@ -288,7 +311,8 @@ void tx_worker(uhd::usrp::multi_usrp::sptr usrp,
     const uhd::time_spec_t t0,
     const size_t prt_samps,
     const size_t pulse_samps,
-    std::atomic<bool>& want_active)
+    std::atomic<bool>& want_active,
+    std::atomic<uint64_t>& tx_pulses)
 {
     std::cout << boost::format("[%s] Creating the TX streamer...") % NOW() << std::endl;
 
@@ -309,9 +333,33 @@ void tx_worker(uhd::usrp::multi_usrp::sptr usrp,
                  % pulse_samps % (pulse_samps / rate * 1e6) % num_channels
               << std::endl;
 
-    // A plain rectangular pulse at 80% scale. Swap in a shaped or coded waveform later.
-    std::vector<std::complex<float>> pulse(pulse_samps, {0.8F, 0.0F});
+    // Zero tail to flush the DUC. Below the master clock rate, the FPGA's DUC interpolates
+    // the host samples up to 125 MS/s with half-band and CIC filters. Each burst starts
+    // with those filters empty, so the waveform comes out about 21 input samples (~11 us
+    // at 1.953125 MS/s) after the burst starts. At end_of_burst the radio stops, and
+    // whatever is still inside the filters is lost. Without this tail, the last ~11 us of
+    // the pulse never go on air. The zeros push it out.
+    const size_t tail_samps  = 32;
+    const size_t burst_samps = pulse_samps + tail_samps;
+    if (burst_samps > prt_samps) {
+        throw std::runtime_error(str(boost::format("TX burst (%u + %u samples) is longer than the PRT (%u samples)")
+                                     % pulse_samps % tail_samps % prt_samps));
+    }
+
+    // A plain rectangular pulse at full scale, then the zero tail. Swap in a shaped or
+    // coded waveform later.
+    std::vector<std::complex<float>> pulse(burst_samps, {0.0F, 0.0F});
+    // std::fill(pulse.begin(), pulse.begin() + pulse_samps, std::complex<float>(1.0F, 0.0F));
+
+    // Make a simple linear chirp for testing. The frequency sweeps from -0.1 to +0.1 cycles/sample over the pulse.
+    for (size_t i = 0; i < pulse_samps; i++) {
+        const double phase = 2.0 * M_PI * (-0.1 + 0.1 * double(i) / pulse_samps) * double(i);
+        pulse[i] = std::complex<float>(std::cos(phase), std::sin(phase));
+    }
+
     std::vector<const void*> buffs(num_channels, pulse.data()); // same waveform on each channel
+
+
 
     std::atomic<bool> async_active(true);
     std::thread async_thread([&]() { tx_async_worker(tx_stream, start_time, async_active); });
@@ -341,14 +389,15 @@ void tx_worker(uhd::usrp::multi_usrp::sptr usrp,
         std::this_thread::sleep_until(host_at_pulse - max_lead);
 
         md.time_spec = t0 + uhd::time_spec_t::from_ticks(tick, rate);
-        const size_t sent = tx_stream->send(buffs, pulse_samps, md, 1.0);
-        if (sent != size_t(pulse_samps)) {
+        const size_t sent = tx_stream->send(buffs, burst_samps, md, 1.0);
+        if (sent != burst_samps) {
             std::cerr << boost::format("[%s] TX send timed out on pulse %u (%u of %u samples)")
-                         % NOW() % k % sent % pulse_samps
+                         % NOW() % k % sent % burst_samps
                       << std::endl;
         }
         k++;
     }
+    tx_pulses = uint64_t(k); // gpio_worker triggers exactly this many pulses
 
     // Pulses already queued still go out. Wait past the last one so its ACKs are counted.
     std::this_thread::sleep_for(max_lead + std::chrono::milliseconds(100));
@@ -360,23 +409,28 @@ void tx_worker(uhd::usrp::multi_usrp::sptr usrp,
 
 #pragma endregion
 
-#pragma region GPIO
+#pragma region TRIG
 
-// GPIO pins cannot be streamed. Instead, the pin is put in ATR (automatic transmit/receive)
-// mode: the FPGA drives it from the radio's state, so it goes high on exactly the clock
-// cycles a TX burst is on air, with no host involvement.
-//
-// The radio has four ATR states, each with its own output value:
-//   ATR_0X  idle (neither TX nor RX)
-//   ATR_RX  receive only      -> between pulses (RX streams continuously)
-//   ATR_TX  transmit only
-//   ATR_XX  full duplex       -> during a pulse (TX burst while RX streams)
+// The trigger is on bank FP0A. Only data[0] is routed to radio 0 (setup_gpio), so only
+// that pin follows the timed commands. The other pins stay with the PS.
+const std::string gpio_bank = "FP0A";
+const uint32_t gpio_pins    = 0xFFF; // all 12 pins on the bank
+
+// GPIO pins cannot be streamed, so there are two ways to drive a trigger from the radio:
+//   ATR (automatic transmit/receive): the FPGA sets the pin from the radio's TX/RX state.
+//     It goes high the moment a TX burst starts at the radio, but the RF only appears
+//     after the DUC filter delay (~10.7 us at decimation 64), so an ATR trigger always
+//     leads by that delay and cannot be adjusted.
+//   Timed commands: the pin is in manual mode (CTRL = 0) and the host writes its OUT
+//     register with set_command_time(). The radio holds each write until its clock
+//     reaches that time, so the edge lands on an exact device-clock tick (8 ns at
+//     125 MHz) no matter when the host sent it. This is what trxd uses, so the edge can
+//     be placed anywhere relative to the RF.
 void setup_gpio(uhd::usrp::multi_usrp::sptr usrp, const start_time_type& start_time)
 {
-    const std::string bank = "FP0A";
-    const std::string src  = "RF0";
-    const uint32_t pins    = 0xFFF; // all 12 pins on the bank
+    const std::string src = "RF0";
 
+    // Timed commands are executed by the radio, so the pin must be sourced from a radio.
     for (const auto& src_bank : usrp->get_gpio_src_banks()) {
         auto srcs = usrp->get_gpio_src(src_bank);
         std::cout << boost::format("[%s] GPIO %s available sources: %s")
@@ -388,16 +442,77 @@ void setup_gpio(uhd::usrp::multi_usrp::sptr usrp, const start_time_type& start_t
         usrp->set_gpio_src(src_bank, srcs);
     }
 
-    usrp->set_gpio_attr(bank, "CTRL", pins, 0xFFF);  // All driven by the ATR logic
-    usrp->set_gpio_attr(bank, "DDR", pins, pins);    // 1 = output
-    usrp->set_gpio_attr(bank, "ATR_0X", 0, pins);    // idle: low
-    usrp->set_gpio_attr(bank, "ATR_RX", 0, pins);    // RX only (between pulses): low
-    usrp->set_gpio_attr(bank, "ATR_TX", pins, pins); // TX only: high
-    usrp->set_gpio_attr(bank, "ATR_XX", pins, pins); // TX + RX (during a pulse): high
+    usrp->set_gpio_attr(gpio_bank, "CTRL", 0, gpio_pins);         // 0 = manual (driven by OUT)
+    usrp->set_gpio_attr(gpio_bank, "DDR", gpio_pins, gpio_pins);  // 1 = output
+    usrp->set_gpio_attr(gpio_bank, "OUT", 0, gpio_pins);          // start low
 
-    std::cout << boost::format("[%s] GPIO %s data[0] follows TX bursts (CTRL=0x%03x DDR=0x%03x)")
-                     % NOW() % bank % usrp->get_gpio_attr(bank, "CTRL")
-                     % usrp->get_gpio_attr(bank, "DDR")
+    std::cout << boost::format("[%s] GPIO %s data[0] driven by timed commands (CTRL=0x%03x DDR=0x%03x)")
+                     % NOW() % gpio_bank % usrp->get_gpio_attr(gpio_bank, "CTRL")
+                     % usrp->get_gpio_attr(gpio_bank, "DDR")
+              << std::endl;
+}
+
+// Raises the trigger trigger_lead seconds before each pulse's RF starts and lowers it when
+// the RF ends. Pulse k's burst starts at the radio at t0 + k * PRT, and its RF appears
+// tx_delay later (the DUC filter delay, measured on the scope).
+//
+// The radio's command queue is short, so this thread only stays max_lead ahead of the
+// device (a few pulses), unlike tx_worker's 50 ms. It runs until it has triggered as many
+// pulses as tx_worker sent (tx_pulses), so pulses still queued at stop get their trigger.
+void gpio_worker(uhd::usrp::multi_usrp::sptr usrp,
+    const start_time_type& start_time,
+    const uhd::time_spec_t t0,
+    const size_t prt_samps,
+    const size_t pulse_samps,
+    const double tx_delay,
+    const double trigger_lead,
+    std::atomic<uint64_t>& tx_pulses)
+{
+    uhd::set_thread_priority_safe(1.0F, true);
+
+    const double rate = usrp->get_tx_rate();
+    const double rise = tx_delay - trigger_lead;                 // after the burst start
+    const double fall = tx_delay + double(pulse_samps) / rate;   // RF end
+
+    std::cout << boost::format("[%s] GPIO trigger %.3f us before the RF (rise %+.3f us, fall %+.3f us from burst start)")
+                 % NOW() % (trigger_lead * 1e6) % (rise * 1e6) % (fall * 1e6)
+              << std::endl;
+
+    const auto to_host = [](double secs) {
+        return std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(secs));
+    };
+    const auto max_lead   = std::chrono::milliseconds(5);
+    const auto host_at_t0 = std::chrono::steady_clock::now()
+                            + to_host((t0 - usrp->get_time_now()).get_real_secs());
+
+    uint64_t k = 0, late = 0;
+    while (k < tx_pulses) {
+        const uint64_t tick     = k * prt_samps;
+        const auto host_at_rise = host_at_t0 + to_host(double(tick) / rate + rise);
+        std::this_thread::sleep_until(host_at_rise - max_lead);
+
+        // A command whose time has passed still executes, but late, as soon as it arrives
+        if (std::chrono::steady_clock::now() > host_at_rise) {
+            late++;
+        }
+
+        // multi_usrp's command time applies to every register write that follows, from
+        // any thread, so clear it right away. No other thread writes registers while
+        // pulses run.
+        const uhd::time_spec_t t_burst = t0 + uhd::time_spec_t::from_ticks(tick, rate);
+        usrp->set_command_time(t_burst + uhd::time_spec_t(rise));
+        usrp->set_gpio_attr(gpio_bank, "OUT", gpio_pins, gpio_pins);
+        usrp->set_command_time(t_burst + uhd::time_spec_t(fall));
+        usrp->set_gpio_attr(gpio_bank, "OUT", 0, gpio_pins);
+        usrp->clear_command_time();
+        k++;
+    }
+
+    // Commands execute in order, so this untimed write lands after the last falling edge
+    usrp->set_gpio_attr(gpio_bank, "OUT", 0, gpio_pins);
+
+    std::cout << boost::format("[%s] GPIO triggered %u pulses, %u late") % NOW() % k % late
               << std::endl;
 }
 
@@ -436,14 +551,33 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
     // units:
     // - freq in Hz
     // - prf in Hz
-    // - tx_gain in dB
     // - pulse_width in seconds
     // - duration in seconds
-    double freq = 2.0e6;
+    double freq = 10.0e6;
     double prf = 1475.0;
-    double tx_gain = 20.0;
-    double pulse_width = 100.0e-6;
+    double pulse_width = 80.0e-6;
     double duration = 42.0;
+
+    // Frequency (GHz) | Maximum Output Power (dBm) when all amplifiers are enabled
+    // 0.01 – 0.5      | 16
+    // 0. 5 – 1        | 18
+    // 1 – 4           | 18
+    // 4 – 6           | 12
+    bool tx_amp = true;     // keep the TX amplifier stage in the path at every gain (see below)
+    double tx_gain = 10.0;  // in dB
+
+
+    // GPIO trigger timing. tx_delay is the time from a burst starting at the radio to its
+    // RF appearing at the TX/RX port, mostly the DUC filter delay. It was measured on the
+    // scope at decimation 64 (~21 samples) and changes with the decimation. The trigger
+    // rises trigger_lead before the RF and falls when the RF ends.
+    double tx_delay     = 10.7e-6;
+    double trigger_lead = 1.0e-6;
+
+    // RX range zero, in RX samples after each burst start: where the TX leakage first
+    // appears in the RX stream (DUC delay + analog path + DDC delay). Measured with
+    // plot_rx.py at decimation 64. Changes with the decimation.
+    size_t rx_delay_samps = 45;
 
     // setup the program options
     po::options_description desc("options");
@@ -451,6 +585,7 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
         ("help", "Show this help message and exit.")
         ("verbose", po::value<int>(&verbose)->default_value(0), "Verbose output (0-2).")
         ("args", po::value<std::string>(&args)->default_value(args), "USRP device args.")
+        ("duration", po::value<double>(&duration)->default_value(duration), "Duration of the test in seconds.")
     ;
     // clang-format on
     po::variables_map vm;
@@ -464,7 +599,6 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
         return EXIT_SUCCESS;
     }
 
-    std::cout << std::endl;
     uhd::usrp::multi_usrp::sptr usrp = uhd::usrp::multi_usrp::make(args);
 
     start_time_type start_time(std::chrono::steady_clock::now());
@@ -480,6 +614,7 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
     std::cout << boost::format("[%s] Master clock rate: %.3f MHz") % NOW() % (clock_rate / 1e6) << std::endl;
 
     std::atomic<bool> want_active(true);
+    std::atomic<uint64_t> tx_pulses(UINT64_MAX); // set by tx_worker when it stops
     std::vector<std::thread> threads;
 
     // hard-coded for now, will replace with RadarKit's preference derived configurations
@@ -544,6 +679,23 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
                          % (360.0 * (rx_actual - tx_actual) * double(prt_samps) / rate)
                       << std::endl;
         }
+        // TX amplifier. The N310 front end (Magnesium) has no separate "amp on" call. The
+        // amp is one of the gain stages, next to the AD9371 attenuator ("rfic") and the
+        // DSA ("dsa"). Its supply and enable bits are always on (the driver leaves them on
+        // in both ATR states for faster settling). What changes is an RF switch that routes
+        // the signal through the amp and the TX filter bank, or around both through a
+        // bypass path. The gain profile decides how that switch is set:
+        //   "default"                             gain table: amp bypassed below 40 dB of
+        //                                         TX gain, in the path from 40 dB up
+        //   "default_rf_filter_bypass_always_off" same gain table, but the amp (and the
+        //                                         filter bank) are always in the path
+        //   "default_rf_filter_bypass_always_on"  amp always bypassed
+        //   "manual"                              set "rfic", "dsa" and "amp" (0 or 10 dB)
+        //                                         one by one with set_tx_gain(g, name, ch)
+        // The driver reads the profile of channel 0 for the whole radio, and it uses the
+        // profile only when the gain or frequency is set next. So set it on both channels,
+        // before set_tx_gain().
+        usrp->set_tx_gain_profile(tx_amp ? "default_rf_filter_bypass_always_off" : "default", ch);
         usrp->set_tx_gain(tx_gain, ch);
         usrp->set_tx_antenna("TX/RX", ch);
         usrp->set_rx_antenna("RX2", ch);
@@ -552,9 +704,9 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
         const auto names = usrp->get_tx_sensor_names(ch);
         if (std::find(names.begin(), names.end(), "lo_locked") != names.end()) {
             const bool locked = usrp->get_tx_sensor("lo_locked", ch).to_bool();
-            std::cout << boost::format("[%s] TX ch %u: %.3f MHz, %.1f dB, LO %s")
+            std::cout << boost::format("[%s] TX ch %u: %.3f MHz, %.1f dB, gain profile %s, LO %s")
                          % NOW() % ch % (usrp->get_tx_freq(ch) / 1e6) % usrp->get_tx_gain(ch)
-                         % (locked ? "locked" : "NOT LOCKED")
+                         % usrp->get_tx_gain_profile(ch) % (locked ? "locked" : "NOT LOCKED")
                       << std::endl;
         }
     }
@@ -574,15 +726,21 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
 
     // spawn a thread to handle the RX stream
     threads.emplace_back([=, &want_active]() {
-        rx_worker(usrp, args, start_time, t0, prt_samps, pulse_samps, want_active);
+        rx_worker(usrp, args, start_time, t0, prt_samps, pulse_samps, rx_delay_samps, want_active);
     });
     uhd::set_thread_name(&threads.back(), "rx_worker");
 
     // spawn a thread to handle the TX pulses
-    threads.emplace_back([=, &want_active]() {
-        tx_worker(usrp, args, start_time, t0, prt_samps, pulse_samps, want_active);
+    threads.emplace_back([=, &want_active, &tx_pulses]() {
+        tx_worker(usrp, args, start_time, t0, prt_samps, pulse_samps, want_active, tx_pulses);
     });
     uhd::set_thread_name(&threads.back(), "tx_worker");
+
+    // spawn a thread to drive the GPIO trigger with timed commands
+    threads.emplace_back([=, &tx_pulses]() {
+        gpio_worker(usrp, start_time, t0, prt_samps, pulse_samps, tx_delay, trigger_lead, tx_pulses);
+    });
+    uhd::set_thread_name(&threads.back(), "gpio_worker");
 
     const int64_t secs  = int64_t(duration);
     const int64_t usecs = int64_t((duration - double(secs)) * 1e6);
