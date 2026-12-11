@@ -9,7 +9,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <cstdint>
 #include <complex>
 #include <cstdlib>
@@ -113,9 +112,9 @@ void rx_worker(uhd::usrp::multi_usrp::sptr usrp,
     const size_t max_pulses_to_write = 10; // Only write the first 10 pulses to the file
 
     uhd::rx_metadata_t md;
-    size_t offset         = 0;     // next sample position within the current pulse (column)
-    size_t pulse_count    = 0;     // complete pulses received
-    size_t dropped_count  = 0;     // pulses discarded because samples were lost
+    size_t offset         = 0;
+    size_t pulse_count    = 0;
+    size_t dropped_count  = 0;
     size_t timeout_count  = 0;
     size_t overflow_count = 0;
     size_t num_rx_samps   = 0;
@@ -210,9 +209,6 @@ void rx_worker(uhd::usrp::multi_usrp::sptr usrp,
                 fwrite(&prt_samps, sizeof(prt_samps), 1, fid);
             }
             fwrite(pulse.data(), sizeof(std::complex<float>), pulse.size(), fid);
-            std::cout << boost::format("[%s] Wrote pulse %u (%u x %u) to rx_samples.bin")
-                         % NOW() % pulse_count % num_channels % prt_samps
-                      << std::endl;
             if (pulse_count + 1 == max_pulses_to_write) {
                 fclose(fid);
                 fid = nullptr;
@@ -264,18 +260,22 @@ void tx_async_worker(uhd::tx_streamer::sptr tx_stream,
         const size_t ch = amd.channel;
         switch (amd.event_code) {
             case uhd::async_metadata_t::EVENT_CODE_BURST_ACK:
-                ack_count[ch]++; // a burst (one pulse) finished on this channel
+                // a burst (one pulse) finished on this channel
+                ack_count[ch]++;
                 break;
             case uhd::async_metadata_t::EVENT_CODE_UNDERFLOW:
             case uhd::async_metadata_t::EVENT_CODE_UNDERFLOW_IN_PACKET:
-                underflow_count[ch]++; // ran out of samples in the middle of a burst
+                // ran out of samples in the middle of a burst
+                underflow_count[ch]++;
                 break;
             case uhd::async_metadata_t::EVENT_CODE_SEQ_ERROR:
             case uhd::async_metadata_t::EVENT_CODE_SEQ_ERROR_IN_BURST:
-                seq_error_count[ch]++; // a packet was lost between host and device
+                // a packet was lost between host and device
+                seq_error_count[ch]++;
                 break;
             case uhd::async_metadata_t::EVENT_CODE_TIME_ERROR:
-                late_count[ch]++; // a burst arrived after its time_spec had passed
+                // a burst arrived after its time_spec had passed
+                late_count[ch]++;
                 if (late_count[ch] <= 5) {
                     std::cerr << boost::format("[%s] TX late on ch %u at device time %.6f s")
                                  % NOW() % amd.channel % amd.time_spec.get_real_secs()
@@ -289,6 +289,7 @@ void tx_async_worker(uhd::tx_streamer::sptr tx_stream,
     }
 
     for (size_t ch = 0; ch < num_channels; ch++) {
+        // Report the count of each type of event for each channel
         std::cout << boost::format("[%s] TX ch %u: burst ACKs = %u (one per pulse), underflow = %u, seq_error = %u, late = %u")
                      % NOW() % ch % ack_count[ch] % underflow_count[ch] % seq_error_count[ch] % late_count[ch]
                   << std::endl;
@@ -328,7 +329,7 @@ void tx_worker(uhd::usrp::multi_usrp::sptr usrp,
     // while k * prt in floating point accumulates error over a long run.
     const double rate = usrp->get_tx_rate();
 
-    std::cout << boost::format("[%s] TX rate %f Msps, PRT %u samples (%.1f kHz), pulse %u samples (%.4f us) on %u channels")
+    std::cout << boost::format("[%s] TX rate %f Msps, PRT %u samples (%.4f kHz), pulse %u samples (%.4f us) on %u channels")
                  % NOW() % (rate * 1e-6) % prt_samps % (rate / prt_samps * 1e-3)
                  % pulse_samps % (pulse_samps / rate * 1e6) % num_channels
               << std::endl;
@@ -351,9 +352,9 @@ void tx_worker(uhd::usrp::multi_usrp::sptr usrp,
     std::vector<std::complex<float>> pulse(burst_samps, {0.0F, 0.0F});
     // std::fill(pulse.begin(), pulse.begin() + pulse_samps, std::complex<float>(1.0F, 0.0F));
 
-    // Make a simple linear chirp for testing. The frequency sweeps from -0.1 to +0.1 cycles/sample over the pulse.
+    // A simple linear chirp from -0.5 to +0.5 rad/sample over the pulse.
     for (size_t i = 0; i < pulse_samps; i++) {
-        const double phase = 2.0 * M_PI * (-0.1 + 0.1 * double(i) / pulse_samps) * double(i);
+        const double phase = (-0.5 + 0.5 * double(i) / pulse_samps) * double(i);
         pulse[i] = std::complex<float>(std::cos(phase), std::sin(phase));
     }
 
@@ -397,7 +398,7 @@ void tx_worker(uhd::usrp::multi_usrp::sptr usrp,
         }
         k++;
     }
-    tx_pulses = uint64_t(k); // gpio_worker triggers exactly this many pulses
+    tx_pulses = uint64_t(k); // trig_worker triggers exactly this many pulses
 
     // Pulses already queued still go out. Wait past the last one so its ACKs are counted.
     std::this_thread::sleep_for(max_lead + std::chrono::milliseconds(100));
@@ -459,7 +460,7 @@ void setup_gpio(uhd::usrp::multi_usrp::sptr usrp, const start_time_type& start_t
 // The radio's command queue is short, so this thread only stays max_lead ahead of the
 // device (a few pulses), unlike tx_worker's 50 ms. It runs until it has triggered as many
 // pulses as tx_worker sent (tx_pulses), so pulses still queued at stop get their trigger.
-void gpio_worker(uhd::usrp::multi_usrp::sptr usrp,
+void trig_worker(uhd::usrp::multi_usrp::sptr usrp,
     const start_time_type& start_time,
     const uhd::time_spec_t t0,
     const size_t prt_samps,
@@ -518,6 +519,65 @@ void gpio_worker(uhd::usrp::multi_usrp::sptr usrp,
 
 #pragma endregion
 
+#pragma region TUNE
+
+// Makes the N310's RF frequency land exactly on freq below 300 MHz, for one direction.
+//
+// Below 300 MHz the N310 (magnesium) mixes twice: RF = AD9371 LO ("rfic") - ADF4351 LO
+// ("lowband"). set_tx_freq() / set_rx_freq() put the ADF4351 at a fixed IF minus freq
+// (IF = 1.95 GHz for TX, 2.4418 GHz for RX), then move the AD9371 to ADF4351 + freq.
+// Both are fractional-N synthesizers with fixed steps:
+//   ADF4351: PFD / 4095, where the PFD is the master clock divided down to <= 25 MHz
+//            (25 MHz / 4095 = 6105 Hz at 125 MHz)
+//   AD9371:  whole Hz, then rounded to a grid of 2 * master clock / 33546240 / 4
+//            (1.863 Hz between 1.5 and 3 GHz)
+// With the ADF4351 where UHD puts it, the AD9371 usually cannot reach ADF4351 + freq
+// exactly, so RF is off by up to ~1 Hz, and by a different amount on TX and RX because
+// their IFs differ. But only every fifth ADF4351 step lands on the AD9371 grid
+// (6105 Hz = 3276.8 AD9371 steps). Moving the ADF4351 by up to two steps (~12 kHz, far
+// inside the IF filter) onto one of those makes ADF4351 + freq a grid point, as long as
+// freq itself is on the grid. Every multiple of the sample rate (1.953125 MHz) is.
+//
+// The LOs are set directly with set_{tx,rx}_lo_freq(), and the coerced values UHD returns
+// decide which step works, so nothing here depends on the constants above being exact.
+// Both LOs are shared by the two channels of the AD9371, so this retunes both channels.
+// Returns the RF frequency UHD reports afterwards.
+double snap_lowband_lo(uhd::usrp::multi_usrp::sptr usrp,
+    const double freq,
+    const size_t ch,
+    const bool tx)
+{
+    const auto set_lo = [&](double f, const std::string& name) {
+        return tx ? usrp->set_tx_lo_freq(f, name, ch) : usrp->set_rx_lo_freq(f, name, ch);
+    };
+    const auto get_lo = [&](const std::string& name) {
+        return tx ? usrp->get_tx_lo_freq(name, ch) : usrp->get_rx_lo_freq(name, ch);
+    };
+    const auto get_rf = [&]() { return tx ? usrp->get_tx_freq(ch) : usrp->get_rx_freq(ch); };
+
+    // At 300 MHz and up the AD9371 makes RF directly, and multiples of the sample rate
+    // are already exact.
+    if (freq >= 300e6) {
+        return get_rf();
+    }
+
+    const double mcr  = usrp->get_master_clock_rate();
+    const double pfd  = mcr / std::ceil(mcr / 25e6);
+    const double step = pfd / 4095.0;
+    const double k0   = std::round(get_lo("lowband") / step);
+
+    for (int j : {0, 1, -1, 2, -2, 3, -3}) {
+        const double lowband = set_lo((k0 + j) * step, "lowband");
+        const double rfic    = set_lo(lowband + freq, "rfic");
+        if (std::abs(rfic - lowband - freq) < 1e-4) {
+            return get_rf();
+        }
+    }
+    return get_rf(); // no exact setting found, the caller reports the residual
+}
+
+#pragma endregion
+
 #pragma region MAIN
 
 // main
@@ -553,7 +613,7 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
     // - prf in Hz
     // - pulse_width in seconds
     // - duration in seconds
-    double freq = 10.0e6;
+    double freq = 50.0e6;
     double prf = 1475.0;
     double pulse_width = 80.0e-6;
     double duration = 42.0;
@@ -566,6 +626,10 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
     bool tx_amp = true;     // keep the TX amplifier stage in the path at every gain (see below)
     double tx_gain = 10.0;  // in dB
 
+    // RX gain, 0 to 75 dB on the N310. As with TX, the driver splits it across stages: the
+    // AD9371 attenuator ("rfic"), the DSA ("dsa") and the LNA ("amp"). Too much gain lets
+    // the TX leakage at range zero clip the ADC.
+    double rx_gain = 10.0;  // in dB
 
     // GPIO trigger timing. tx_delay is the time from a burst starting at the radio to its
     // RF appearing at the TX/RX port, mostly the DUC filter delay. It was measured on the
@@ -631,10 +695,9 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
     // every sample, so any sample is a valid start. (Being a multiple of the 10 MHz
     // reference is not enough: 10 MHz * 1953 / 1.953125 MS/s = 9999.36 cycles.)
     const double rate = usrp->get_tx_rate(); // the rate actually set, after coercion
-    const double requested_freq = freq;
-    freq = std::round(freq / rate) * rate;
+    const double best_freq = std::round(freq / rate) * rate;
     std::cout << boost::format("[%s] Center frequency %.6f MHz -> %.6f MHz (%d x %.6f MS/s)")
-                 % NOW() % (requested_freq / 1e6) % (freq / 1e6) % int(std::lround(freq / rate))
+                 % NOW() % (freq / 1e6) % (best_freq / 1e6) % int(std::lround(best_freq / rate))
                  % (rate / 1e6)
               << std::endl;
 
@@ -643,7 +706,7 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
     // the NCO. Here the NCO is pinned to 0 Hz so only the RF LOs move the signal. They run
     // continuously, phase locked to the reference that also clocks the sample rate. The
     // NCO's phase across the idle gaps between bursts is not documented, so it is left out.
-    uhd::tune_request_t tune_req(freq);
+    uhd::tune_request_t tune_req(best_freq);
     tune_req.dsp_freq_policy = uhd::tune_request_t::POLICY_MANUAL;
     tune_req.dsp_freq        = 0.0;
 
@@ -654,16 +717,31 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
     // the receiver off the TX/RX switch. Each AD9371 shares its LO across its channel
     // pair, so channels 0 and 1 are tuned together.
     for (size_t ch : {0, 1}) {
-        const uhd::tune_result_t tx_tune = usrp->set_tx_freq(tune_req, ch);
-        const uhd::tune_result_t rx_tune = usrp->set_rx_freq(tune_req, ch);
+        // Setup the antenna ports.
+        usrp->set_tx_antenna("TX/RX", ch);
+        usrp->set_rx_antenna("RX2", ch);
+
+        // Tune. Even below 300 MHz, where snap_lowband_lo() then moves the LOs, this is
+        // needed: it selects the band (lowband or highband mixing path, RF switches and
+        // filter banks) and sets the DSP shift to 0. snap_lowband_lo() only moves the two
+        // LO frequencies.
+        usrp->set_tx_freq(tune_req, ch);
+        usrp->set_rx_freq(tune_req, ch);
+
+        // Below 300 MHz, set_*_freq() leaves the RF up to ~1 Hz off, differently on TX and
+        // RX. Move the LOs so both land exactly on best_freq (see snap_lowband_lo). The DSP
+        // shift is still 0, so the RF frequencies are the actual frequencies.
+        const double tx_actual = snap_lowband_lo(usrp, best_freq, ch, true);
+        const double rx_actual = snap_lowband_lo(usrp, best_freq, ch, false);
         if (verbose) {
-            std::cout << boost::format("[%s] TX ch %u tune:\n%s") % NOW() % ch % tx_tune.to_pp_string() << std::endl;
-            std::cout << boost::format("[%s] RX ch %u tune:\n%s") % NOW() % ch % rx_tune.to_pp_string() << std::endl;
+            std::cout << boost::format("[%s] ch %u LOs: TX rfic %.6f - lowband %.6f Hz, RX rfic %.6f - lowband %.6f Hz")
+                         % NOW() % ch % usrp->get_tx_lo_freq("rfic", ch) % usrp->get_tx_lo_freq("lowband", ch)
+                         % usrp->get_rx_lo_freq("rfic", ch) % usrp->get_rx_lo_freq("lowband", ch)
+                      << std::endl;
         }
 
         // The synthesizer may land slightly off the requested frequency. Any error
         // accumulates: pulse k is off by k * (error * prt_samps / rate) cycles.
-        const double tx_actual = tx_tune.actual_rf_freq + tx_tune.actual_dsp_freq;
         const double cycles    = tx_actual * double(prt_samps) / rate;
         const double step_deg  = 360.0 * (cycles - std::round(cycles));
         std::cout << boost::format("[%s] TX ch %u actual %.6f Hz, phase step %.3g deg/pulse (%.3g deg after %.0f s)")
@@ -672,13 +750,14 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
 
         // For the echoes, what matters is that the RX LO matches the TX LO exactly. Then
         // the TX phase cancels on receive and a stationary target has a constant phase.
-        const double rx_actual = rx_tune.actual_rf_freq + rx_tune.actual_dsp_freq;
-        if (rx_actual != tx_actual) {
+        // Compare with a tolerance: each value is a difference of two ~2 GHz doubles
+        if (std::abs(rx_actual - tx_actual) > 1e-3) {
             std::cerr << boost::format("[%s] WARNING: ch %u RX %.6f Hz != TX %.6f Hz, echo phase drifts %.3g deg/pulse")
                          % NOW() % ch % rx_actual % tx_actual
                          % (360.0 * (rx_actual - tx_actual) * double(prt_samps) / rate)
                       << std::endl;
         }
+
         // TX amplifier. The N310 front end (Magnesium) has no separate "amp on" call. The
         // amp is one of the gain stages, next to the AD9371 attenuator ("rfic") and the
         // DSA ("dsa"). Its supply and enable bits are always on (the driver leaves them on
@@ -697,14 +776,22 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
         // before set_tx_gain().
         usrp->set_tx_gain_profile(tx_amp ? "default_rf_filter_bypass_always_off" : "default", ch);
         usrp->set_tx_gain(tx_gain, ch);
-        usrp->set_tx_antenna("TX/RX", ch);
-        usrp->set_rx_antenna("RX2", ch);
+
+        // A radar needs a fixed RX gain so echo amplitudes can be compared. The AD9371 has
+        // an AGC, but the N310 driver (magnesium) never enables it and does not implement
+        // set_rx_agc() (it throws). The gain set here is what the receiver uses.
+        usrp->set_rx_gain(rx_gain, ch);
     }
     for (size_t ch : {0, 1}) {
+        // The gain actually set, after UHD rounds it to the steps the stages can do
+        std::cout << boost::format("[%s] RX ch %u: %.6f MHz, %.1f dB (range %.1f to %.1f dB)")
+                     % NOW() % ch % (usrp->get_rx_freq(ch) / 1e6) % usrp->get_rx_gain(ch)
+                     % usrp->get_rx_gain_range(ch).start() % usrp->get_rx_gain_range(ch).stop()
+                  << std::endl;
         const auto names = usrp->get_tx_sensor_names(ch);
         if (std::find(names.begin(), names.end(), "lo_locked") != names.end()) {
             const bool locked = usrp->get_tx_sensor("lo_locked", ch).to_bool();
-            std::cout << boost::format("[%s] TX ch %u: %.3f MHz, %.1f dB, gain profile %s, LO %s")
+            std::cout << boost::format("[%s] TX ch %u: %.6f MHz, %.1f dB, gain profile %s, LO %s")
                          % NOW() % ch % (usrp->get_tx_freq(ch) / 1e6) % usrp->get_tx_gain(ch)
                          % usrp->get_tx_gain_profile(ch) % (locked ? "locked" : "NOT LOCKED")
                       << std::endl;
@@ -738,15 +825,14 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
 
     // spawn a thread to drive the GPIO trigger with timed commands
     threads.emplace_back([=, &tx_pulses]() {
-        gpio_worker(usrp, start_time, t0, prt_samps, pulse_samps, tx_delay, trigger_lead, tx_pulses);
+        trig_worker(usrp, start_time, t0, prt_samps, pulse_samps, tx_delay, trigger_lead, tx_pulses);
     });
-    uhd::set_thread_name(&threads.back(), "gpio_worker");
+    uhd::set_thread_name(&threads.back(), "trig_worker");
 
     const int64_t secs  = int64_t(duration);
     const int64_t usecs = int64_t((duration - double(secs)) * 1e6);
 
     std::chrono::microseconds sleep_duration = std::chrono::seconds(secs) + std::chrono::microseconds(usecs);
-    // std::cout << "sleep_duration.count() = " << sleep_duration.count() << std::endl;
 
     // sleep for duration seconds, then set the want_active flag to false
     std::this_thread::sleep_for(sleep_duration);

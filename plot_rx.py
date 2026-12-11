@@ -16,11 +16,13 @@ Usage:
     python3 plot_rx.py --pulse 3            # A-scope of pulse 3
 """
 
+import blib
 import argparse
 
 import numpy as np
 import matplotlib.pyplot as plt
 
+blib.useTheme("dark")
 
 def main():
     parser = argparse.ArgumentParser(description="Plot data/rx_samples.bin from trxd")
@@ -58,30 +60,30 @@ def main():
 
         # I/Q of one pulse
         ax = axes[0, c]
-        ax.plot(n, x.real, lw=0.8, label="I")
-        ax.plot(n, x.imag, lw=0.8, label="Q")
-        ax.plot(n, np.abs(x), lw=0.8, label="A")
-        ax.set_title(f"Ch {c}: I/Q, pulse {args.pulse}")
+        ax.plot(n, x.real, label="I")
+        ax.plot(n, x.imag, label="Q")
+        ax.plot(n, np.abs(x), label="A")
+        ax.set_title(f"Ch {c}: I/Q: Pulse {args.pulse}")
         ax.set_xlabel("Gate Index")
         ax.set_ylabel("Amplitude (FS)")
-        ax.legend(loc="upper right")
-        ax.grid(True, alpha=0.3)
+        ax.legend(loc="upper right", ncol=3, framealpha=0.5)
+        ax.grid()
 
         # A-scope: power vs time of one pulse
         ax = axes[1, c]
-        ax.plot(n, power_db[args.pulse, c], lw=0.8)
-        ax.set_title(f"Ch {c}: power, pulse {args.pulse}")
+        ax.plot(n, power_db[args.pulse, c])
+        ax.set_title(f"Ch {c}: Power: Pulse {args.pulse}")
         ax.set_ylim(-100, 0)
         ax.set_xlabel("Gate Index")
         ax.set_ylabel("Power (dBFS)")
-        ax.grid(True, alpha=0.3)
+        ax.grid()
 
         # Pulse vs time image of all pulses
         ax = axes[2, c]
         im = ax.imshow(power_db[:, c], aspect="auto", origin="lower", cmap="viridis",
                        extent=[0, prt_samps - 1, -0.5, num_pulses - 0.5],
-                       vmin=-100, vmax=0)
-        ax.set_title(f"Ch {c}: power, all pulses")
+                       vmin=-100, vmax=0, interpolation='nearest')
+        ax.set_title(f"Ch {c}: Power: All pulses")
         ax.set_xlabel("Gate Index")
         ax.set_ylabel("Pulse")
         fig.colorbar(im, ax=ax, label="dBFS")
