@@ -46,19 +46,152 @@ inline std::string time_delta_str(const start_time_type& ref_time)
                % seconds.count() % nanoseconds.count());
 }
 
+// Host time at program start, for the [%s] log prefix. One for the whole process, so
+// log times keep counting across restarts of the workers.
+const start_time_type start_time = std::chrono::steady_clock::now();
+
 #define NOW() (time_delta_str(start_time))
+
+#pragma region CONFIG
+
+// The radar parameters. Plain values only: no device, no threads. The values below are
+// the hard-coded defaults for now; they will come from RadarKit's preferences later.
+// A transceiver keeps its own copy, so the caller can change this object freely and
+// hand it over with transceiver::reconfigure().
+class radar_config
+{
+public:
+    std::string args = "type:n3xx,addr=192.168.10.2,master_clock_rate=125e6";
+
+    // TX and RX sample rate = master clock rate / decimation (125 MHz / 64 = 1.953125 MS/s).
+    // Changing the decimation also changes tx_delay and rx_delay: measure them again.
+    int rx_decimation = 64;
+    int tx_decimation = 64;
+
+    double freq        = 50.0e6;  // center frequency in Hz, snapped by tune_freq()
+    double prf         = 1475.0;  // pulse repetition frequency in Hz
+    double pulse_width = 80.0e-6; // in seconds
+
+    // Frequency (GHz) | Maximum Output Power (dBm) when all amplifiers are enabled
+    // 0.01 – 0.5      | 16
+    // 0. 5 – 1        | 18
+    // 1 – 4           | 18
+    // 4 – 6           | 12
+    bool tx_amp    = true; // keep the TX amplifier stage in the path at every gain (see setup())
+    double tx_gain = 13.0; // in dB
+
+    // Transmit. tx_delay is the time from a burst starting at the radio to its
+    // RF appearing at the TX/RX port, mostly the DUC filter delay. It was measured on the
+    // scope at decimation 64 (~21 samples) and changes with the decimation.
+    double tx_delay = 10.7e-6;
+
+    // RX gain, 0 to 75 dB on the N310. As with TX, the driver splits it across stages: the
+    // AD9371 attenuator ("rfic"), the DSA ("dsa") and the LNA ("amp"). Too much gain lets
+    // the TX leakage at range zero clip the ADC.
+    double rx_gain = 10.0; // in dB
+
+    // RX range zero, in seconds after each burst start: where the TX leakage first
+    // appears in the RX stream (DUC delay + analog path + DDC delay). Measured with
+    // plot_rx.py at decimation 64 as 45 samples (45 / 1.953125 MS/s ~ 23 us).
+    // rx_delay_samps() rounds it to whole RX samples. Changes with the decimation.
+    double rx_delay = 23e-6;
+
+    // GPIO trigger timing. The trigger rises trigger_lead before the RF and falls when the RF ends.
+    double trigger_lead = 0.2e-6;
+};
+
+#pragma endregion
+
+#pragma region TRANSCEIVER
+
+// Owns the device and the worker threads, and applies a radar_config to them.
+//
+//   transceiver trx(cfg);  // open the device, set the clock and time source
+//   trx.setup();           // rates, antennas, tuning, gains
+//   trx.start();           // pick t0, start the RX, TX and trigger workers
+//   ...
+//   trx.stop();            // stop and join the workers
+//
+// The configuration never changes while the workers run: they read cfg without locks.
+// To change it, reconfigure() stops the workers, applies the new values and starts
+// again. A restart costs the 1 s margin before t0 (see start()).
+class transceiver
+{
+public:
+    explicit transceiver(const radar_config& config, int verbose = 0);
+    ~transceiver();
+
+    transceiver(const transceiver&)            = delete;
+    transceiver& operator=(const transceiver&) = delete;
+
+    void setup();
+    void start();
+    void stop();
+    void reconfigure(const radar_config& config);
+
+    // Values derived from the configuration. They live here, not in radar_config, because
+    // they depend on the sample rates the device actually set, which setup() reads back.
+    // TX and RX must agree on prt_samps() and pulse_samps(), or the RX pulse boundaries
+    // drift away from the TX pulses: compute them only here.
+
+    // The rates actually set, after UHD coerces them. Valid after setup().
+    double tx_rate() const { return checked_rate(tx_rate_); }
+    double rx_rate() const { return checked_rate(rx_rate_); }
+
+    // PRT and pulse width in whole samples. plot_rx.py uses round() to match.
+    size_t prt_samps() const { return size_t(std::llround(tx_rate() / cfg.prf)); }
+    size_t pulse_samps() const { return size_t(std::llround(cfg.pulse_width * tx_rate())); }
+
+    // Range zero in whole RX samples (45 at decimation 64), so the RX stream's sample
+    // times stay on the same grid as the range gates.
+    size_t rx_delay_samps() const { return size_t(std::llround(cfg.rx_delay * rx_rate())); }
+
+    // Pulse-to-pulse phase. Pulse k starts at sample k * prt_samps, so between pulses the
+    // carrier advances freq * prt_samps / rate cycles. For every pulse to leave with the
+    // same RF phase, that must be a whole number. Making freq an integer multiple of the
+    // sample rate guarantees it for any PRT: the carrier then completes whole cycles in
+    // every sample, so any sample is a valid start. (Being a multiple of the 10 MHz
+    // reference is not enough: 10 MHz * 1953 / 1.953125 MS/s = 9999.36 cycles.)
+    double tune_freq() const { return std::round(cfg.freq / tx_rate()) * tx_rate(); }
+
+private:
+    // The workers are const: while they run, nothing in the transceiver changes except
+    // want_active, which is atomic. (const does not reach the device behind usrp.)
+    void rx_worker() const;
+    void tx_worker() const;
+    void trig_worker() const;
+
+    double snap_lowband_lo(double freq, size_t ch, bool tx) const;
+
+    static double checked_rate(double rate)
+    {
+        if (rate <= 0.0) {
+            throw std::logic_error("transceiver: call setup() before using the sample rates");
+        }
+        return rate;
+    }
+
+    radar_config cfg;
+    const int verbose;
+    uhd::usrp::multi_usrp::sptr usrp;
+
+    double tx_rate_ = 0.0; // set by setup()
+    double rx_rate_ = 0.0;
+    uhd::time_spec_t t0;   // device time of the first pulse, set by start()
+
+    std::atomic<bool> want_active{false};
+    std::vector<std::thread> threads;
+};
+
+#pragma endregion
 
 #pragma region RX
 
-void rx_worker(uhd::usrp::multi_usrp::sptr usrp,
-    const std::string args,
-    const start_time_type& start_time,
-    const uhd::time_spec_t t0,
-    const size_t prt_samps,
-    const size_t pulse_samps,
-    const size_t rx_delay_samps,
-    std::atomic<bool>& want_active)
+void transceiver::rx_worker() const
 {
+    const size_t prt_samps   = this->prt_samps();
+    const size_t pulse_samps = this->pulse_samps();
+
     std::cout << boost::format("[%s] Creating the RX streamer...") % NOW() << std::endl;
 
     // Set to maximum real-time priority
@@ -67,10 +200,10 @@ void rx_worker(uhd::usrp::multi_usrp::sptr usrp,
     // create a receive streamer
     uhd::stream_args_t rx_stream_args("fc32", "sc16");
     rx_stream_args.channels = {0, 1};
-    rx_stream_args.args = uhd::device_addr_t(args);
+    rx_stream_args.args = uhd::device_addr_t(cfg.args);
     uhd::rx_streamer::sptr rx_stream = usrp->get_rx_stream(rx_stream_args);
 
-    const double rate         = usrp->get_rx_rate();
+    const double rate         = rx_rate();
     const size_t num_channels = rx_stream->get_num_channels();
     const size_t spb          = rx_stream->get_max_num_samps();
 
@@ -81,11 +214,12 @@ void rx_worker(uhd::usrp::multi_usrp::sptr usrp,
               << std::endl;
 
     // Range zero. A pulse starts at the radio at t0 + k * PRT, but its leakage into the
-    // receiver only shows up rx_delay_samps later in the RX stream: the DUC filter delay,
+    // receiver only shows up rx_delay later in the RX stream: the DUC filter delay,
     // the analog path, then the DDC filter delay on the way back. Both radios run on the
     // same clock, so this delay is fixed. Gate 0 is therefore counted from
-    // t_rx = t0 + rx_delay_samps instead of t0. A whole number of samples keeps the
-    // stream's sample times on the same grid as the gates.
+    // t_rx = t0 + rx_delay instead of t0. rx_delay is rounded to whole RX samples, which
+    // keeps the stream's sample times on the same grid as the gates.
+    const size_t rx_delay_samps = this->rx_delay_samps();
     const uhd::time_spec_t t_rx = t0 + uhd::time_spec_t::from_ticks(int64_t(rx_delay_samps), rate);
 
     // 2D layout: num_channels x prt_samps, one contiguous block, channel-major.
@@ -235,9 +369,7 @@ void rx_worker(uhd::usrp::multi_usrp::sptr usrp,
 
 // TX errors are not returned by send(). The device reports them asynchronously, so a
 // separate loop reads them with recv_async_msg(). Each channel reports separately.
-void tx_async_worker(uhd::tx_streamer::sptr tx_stream,
-    const start_time_type& start_time,
-    std::atomic<bool>& want_active)
+void tx_async_worker(uhd::tx_streamer::sptr tx_stream, std::atomic<bool>& want_active)
 {
     // Counted per channel (amd.channel is the streamer channel index), so a channel
     // that is not transmitting shows up as missing ACKs.
@@ -306,28 +438,24 @@ void tx_async_worker(uhd::tx_streamer::sptr tx_stream,
 // Sends one timed burst per pulse: pulse k leaves the antenna at device time
 // t0 + k * PRT. With end_of_burst set on every pulse, the radio outputs zeros between
 // pulses, so the gaps are not underflows.
-void tx_worker(uhd::usrp::multi_usrp::sptr usrp,
-    const std::string args,
-    const start_time_type& start_time,
-    const uhd::time_spec_t t0,
-    const size_t prt_samps,
-    const size_t pulse_samps,
-    std::atomic<bool>& want_active,
-    std::atomic<uint64_t>& tx_pulses)
+void transceiver::tx_worker() const
 {
+    const size_t prt_samps   = this->prt_samps();
+    const size_t pulse_samps = this->pulse_samps();
+
     std::cout << boost::format("[%s] Creating the TX streamer...") % NOW() << std::endl;
 
     uhd::set_thread_priority_safe(1.0F, true);
 
     uhd::stream_args_t tx_stream_args("fc32", "sc16");
     tx_stream_args.channels = {0, 1};
-    tx_stream_args.args = uhd::device_addr_t(args);
+    tx_stream_args.args = uhd::device_addr_t(cfg.args);
     uhd::tx_streamer::sptr tx_stream = usrp->get_tx_stream(tx_stream_args);
     const size_t num_channels = tx_stream->get_num_channels();
 
     // Work in whole samples so pulse timing never drifts. Integer ticks are exact,
     // while k * prt in floating point accumulates error over a long run.
-    const double rate = usrp->get_tx_rate();
+    const double rate = tx_rate();
 
     std::cout << boost::format("[%s] TX rate %f Msps, PRT %u samples (%.4f kHz), pulse %u samples (%.4f us) on %u channels")
                  % NOW() % (rate * 1e-6) % prt_samps % (rate / prt_samps * 1e-3)
@@ -360,10 +488,8 @@ void tx_worker(uhd::usrp::multi_usrp::sptr usrp,
 
     std::vector<const void*> buffs(num_channels, pulse.data()); // same waveform on each channel
 
-
-
     std::atomic<bool> async_active(true);
-    std::thread async_thread([&]() { tx_async_worker(tx_stream, start_time, async_active); });
+    std::thread async_thread([&]() { tx_async_worker(tx_stream, async_active); });
     uhd::set_thread_name(&async_thread, "tx_async");
 
     uhd::tx_metadata_t md;
@@ -398,7 +524,6 @@ void tx_worker(uhd::usrp::multi_usrp::sptr usrp,
         }
         k++;
     }
-    tx_pulses = uint64_t(k); // trig_worker triggers exactly this many pulses
 
     // Pulses already queued still go out. Wait past the last one so its ACKs are counted.
     std::this_thread::sleep_for(max_lead + std::chrono::milliseconds(100));
@@ -412,11 +537,6 @@ void tx_worker(uhd::usrp::multi_usrp::sptr usrp,
 
 #pragma region TRIG
 
-// The trigger is on bank FP0A. Only data[0] is routed to radio 0 (setup_gpio), so only
-// that pin follows the timed commands. The other pins stay with the PS.
-const std::string gpio_bank = "FP0A";
-const uint32_t gpio_pins    = 0xFFF; // all 12 pins on the bank
-
 // GPIO pins cannot be streamed, so there are two ways to drive a trigger from the radio:
 //   ATR (automatic transmit/receive): the FPGA sets the pin from the radio's TX/RX state.
 //     It goes high the moment a TX burst starts at the radio, but the RF only appears
@@ -427,10 +547,29 @@ const uint32_t gpio_pins    = 0xFFF; // all 12 pins on the bank
 //     reaches that time, so the edge lands on an exact device-clock tick (8 ns at
 //     125 MHz) no matter when the host sent it. This is what trxd uses, so the edge can
 //     be placed anywhere relative to the RF.
-void setup_gpio(uhd::usrp::multi_usrp::sptr usrp, const start_time_type& start_time)
+//
+// Raises the trigger trigger_lead seconds before each pulse's RF starts and lowers it when
+// the RF ends. Pulse k's burst starts at the radio at t0 + k * PRT, and its RF appears
+// tx_delay later (the DUC filter delay, measured on the scope).
+//
+// The radio's command queue is short, so this thread only stays max_lead ahead of the
+// device (a few pulses), unlike tx_worker's 50 ms. It runs while want_active is set. At
+// stop, tx_worker may already have queued up to ~50 ms of pulses that still go on air;
+// those get no trigger.
+void transceiver::trig_worker() const
 {
-    const std::string src = "RF0";
+    const size_t prt_samps = this->prt_samps();
 
+    uhd::set_thread_priority_safe(1.0F, true);
+
+    // The trigger is on bank FP0A. Only data[0] is routed to radio 0 (below), so only
+    // that pin follows the timed commands. The other pins stay with the PS.
+    const std::string gpio_bank = "FP0A";
+    const uint32_t gpio_pins    = 0xFFF; // all 12 pins of the bank
+    const std::string src       = "RF0";
+
+    // GPIO setup. This runs inside the 1 s margin before t0, alongside the streamer setup
+    // in the RX and TX threads. These writes are untimed: no command time is set yet.
     // Timed commands are executed by the radio, so the pin must be sourced from a radio.
     for (const auto& src_bank : usrp->get_gpio_src_banks()) {
         auto srcs = usrp->get_gpio_src(src_bank);
@@ -451,32 +590,13 @@ void setup_gpio(uhd::usrp::multi_usrp::sptr usrp, const start_time_type& start_t
                      % NOW() % gpio_bank % usrp->get_gpio_attr(gpio_bank, "CTRL")
                      % usrp->get_gpio_attr(gpio_bank, "DDR")
               << std::endl;
-}
 
-// Raises the trigger trigger_lead seconds before each pulse's RF starts and lowers it when
-// the RF ends. Pulse k's burst starts at the radio at t0 + k * PRT, and its RF appears
-// tx_delay later (the DUC filter delay, measured on the scope).
-//
-// The radio's command queue is short, so this thread only stays max_lead ahead of the
-// device (a few pulses), unlike tx_worker's 50 ms. It runs until it has triggered as many
-// pulses as tx_worker sent (tx_pulses), so pulses still queued at stop get their trigger.
-void trig_worker(uhd::usrp::multi_usrp::sptr usrp,
-    const start_time_type& start_time,
-    const uhd::time_spec_t t0,
-    const size_t prt_samps,
-    const size_t pulse_samps,
-    const double tx_delay,
-    const double trigger_lead,
-    std::atomic<uint64_t>& tx_pulses)
-{
-    uhd::set_thread_priority_safe(1.0F, true);
-
-    const double rate = usrp->get_tx_rate();
-    const double rise = tx_delay - trigger_lead;                 // after the burst start
-    const double fall = tx_delay + double(pulse_samps) / rate;   // RF end
+    const double rate = tx_rate();
+    const double rise = cfg.tx_delay - cfg.trigger_lead;              // after the burst start
+    const double fall = cfg.tx_delay + double(pulse_samps()) / rate;  // RF end
 
     std::cout << boost::format("[%s] GPIO trigger %.3f us before the RF (rise %+.3f us, fall %+.3f us from burst start)")
-                 % NOW() % (trigger_lead * 1e6) % (rise * 1e6) % (fall * 1e6)
+                 % NOW() % (cfg.trigger_lead * 1e6) % (rise * 1e6) % (fall * 1e6)
               << std::endl;
 
     const auto to_host = [](double secs) {
@@ -488,7 +608,7 @@ void trig_worker(uhd::usrp::multi_usrp::sptr usrp,
                             + to_host((t0 - usrp->get_time_now()).get_real_secs());
 
     uint64_t k = 0, late = 0;
-    while (k < tx_pulses) {
+    while (want_active) {
         const uint64_t tick     = k * prt_samps;
         const auto host_at_rise = host_at_t0 + to_host(double(tick) / rate + rise);
         std::this_thread::sleep_until(host_at_rise - max_lead);
@@ -542,10 +662,7 @@ void trig_worker(uhd::usrp::multi_usrp::sptr usrp,
 // decide which step works, so nothing here depends on the constants above being exact.
 // Both LOs are shared by the two channels of the AD9371, so this retunes both channels.
 // Returns the RF frequency UHD reports afterwards.
-double snap_lowband_lo(uhd::usrp::multi_usrp::sptr usrp,
-    const double freq,
-    const size_t ch,
-    const bool tx)
+double transceiver::snap_lowband_lo(const double freq, const size_t ch, const bool tx) const
 {
     const auto set_lo = [&](double f, const std::string& name) {
         return tx ? usrp->set_tx_lo_freq(f, name, ch) : usrp->set_rx_lo_freq(f, name, ch);
@@ -578,126 +695,59 @@ double snap_lowband_lo(uhd::usrp::multi_usrp::sptr usrp,
 
 #pragma endregion
 
-#pragma region MAIN
+#pragma region SETUP
 
-// main
-int UHD_SAFE_MAIN(int argc, char* argv[])
+// Opens the device. The clock and time source are set here, once: they do not depend on
+// the radar parameters, and changing the clock source makes the N310 resynchronize its
+// clocks, which is best done before anything is tuned.
+transceiver::transceiver(const radar_config& config, const int verbose)
+    : cfg(config), verbose(verbose)
 {
-    const std::string help_text =
-    "usage: trxd [OPTIONS]\n"
-    "  This program is transceiver relay to the USRP device. More to come ...\n";
-
-    // hard-coded for now, will replace with RadarKit's preference derived configurations
-    std::string args = "type:n3xx,addr=192.168.10.2,master_clock_rate=125e6";
-
-    // get environmental variable for USRP device args
-    const char* env_args = std::getenv("UHD_CUSTOM_ENV_ARGS");
-    if (env_args) {
-        std::cout << "Using USRP device args from UHD_CUSTOM_ENV_ARGS: " << env_args << std::endl;
-        args = std::string(env_args);
-    } else {
-        std::cout << "Using default USRP device args: " << args << std::endl;
-    }
-
-    std::string rx_subdev, tx_subdev;
-    std::string rx_otw = "sc16";
-    std::string tx_otw = "sc16";
-
-    int verbose = 0;
-
-    const int rx_decimation = 64;
-    const int tx_decimation = 64;
-
-    // units:
-    // - freq in Hz
-    // - prf in Hz
-    // - pulse_width in seconds
-    // - duration in seconds
-    double freq = 50.0e6;
-    double prf = 1475.0;
-    double pulse_width = 80.0e-6;
-    double duration = 42.0;
-
-    // Frequency (GHz) | Maximum Output Power (dBm) when all amplifiers are enabled
-    // 0.01 – 0.5      | 16
-    // 0. 5 – 1        | 18
-    // 1 – 4           | 18
-    // 4 – 6           | 12
-    bool tx_amp = true;     // keep the TX amplifier stage in the path at every gain (see below)
-    double tx_gain = 10.0;  // in dB
-
-    // RX gain, 0 to 75 dB on the N310. As with TX, the driver splits it across stages: the
-    // AD9371 attenuator ("rfic"), the DSA ("dsa") and the LNA ("amp"). Too much gain lets
-    // the TX leakage at range zero clip the ADC.
-    double rx_gain = 10.0;  // in dB
-
-    // GPIO trigger timing. tx_delay is the time from a burst starting at the radio to its
-    // RF appearing at the TX/RX port, mostly the DUC filter delay. It was measured on the
-    // scope at decimation 64 (~21 samples) and changes with the decimation. The trigger
-    // rises trigger_lead before the RF and falls when the RF ends.
-    double tx_delay     = 10.7e-6;
-    double trigger_lead = 1.0e-6;
-
-    // RX range zero, in RX samples after each burst start: where the TX leakage first
-    // appears in the RX stream (DUC delay + analog path + DDC delay). Measured with
-    // plot_rx.py at decimation 64. Changes with the decimation.
-    size_t rx_delay_samps = 45;
-
-    // setup the program options
-    po::options_description desc("options");
-    desc.add_options()
-        ("help", "Show this help message and exit.")
-        ("verbose", po::value<int>(&verbose)->default_value(0), "Verbose output (0-2).")
-        ("args", po::value<std::string>(&args)->default_value(args), "USRP device args.")
-        ("duration", po::value<double>(&duration)->default_value(duration), "Duration of the test in seconds.")
-    ;
-    // clang-format on
-    po::variables_map vm;
-    po::store(po::parse_command_line(argc, argv, desc), vm);
-    po::notify(vm);
-
-    // print the help message
-    if (vm.count("help")) {
-        std::cout << help_text << std::endl;
-        std::cout << desc << std::endl;
-        return EXIT_SUCCESS;
-    }
-
-    uhd::usrp::multi_usrp::sptr usrp = uhd::usrp::multi_usrp::make(args);
-
-    start_time_type start_time(std::chrono::steady_clock::now());
-    std::cout << boost::format("[%s] Creating the usrp device with: %s...") % NOW() % args << std::endl;
+    std::cout << boost::format("[%s] Creating the usrp device with: %s...") % NOW() % cfg.args << std::endl;
+    usrp = uhd::usrp::multi_usrp::make(cfg.args);
 
     if (verbose) {
         std::cout << boost::format("Using Device: %s") % usrp->get_pp_string() << std::endl;
-        std::cout << boost::format("[%s] Setting device timestamp to 0...") % NOW() << std::endl;
+    }
+
+    // Shared time base. TX and RX run on the same device clock, so starting both at t0
+    // puts the first pulse at RX sample 0. For an external 10 MHz / PPS reference, use
+    // set_clock_source("external"), set_time_source("external") and set_time_next_pps().
+    usrp->set_clock_source("internal");
+    usrp->set_time_source("internal");
+    std::cout << boost::format("[%s] Setting device timestamp to 0...") % NOW() << std::endl;
+    usrp->set_time_now(uhd::time_spec_t(0.0));
+}
+
+transceiver::~transceiver()
+{
+    stop();
+}
+
+// Applies cfg to the device: sample rates, antennas, tuning and gains. Call it before
+// start(), and again after the configuration changes (reconfigure() does this).
+void transceiver::setup()
+{
+    if (!threads.empty()) {
+        throw std::logic_error("transceiver: stop() before setup()");
     }
 
     // get clock frequency and print it
-    double clock_rate = usrp->get_master_clock_rate();
+    const double clock_rate = usrp->get_master_clock_rate();
     std::cout << boost::format("[%s] Master clock rate: %.3f MHz") % NOW() % (clock_rate / 1e6) << std::endl;
 
-    std::atomic<bool> want_active(true);
-    std::atomic<uint64_t> tx_pulses(UINT64_MAX); // set by tx_worker when it stops
-    std::vector<std::thread> threads;
+    usrp->set_rx_rate(clock_rate / double(cfg.rx_decimation));
+    usrp->set_tx_rate(clock_rate / double(cfg.tx_decimation));
 
-    // hard-coded for now, will replace with RadarKit's preference derived configurations
-    double rx_rate = clock_rate / (double)rx_decimation;
-    double tx_rate = clock_rate / (double)tx_decimation;
+    // Read back the rates actually set, after coercion. From here on, the derived values
+    // (prt_samps(), tune_freq(), ...) are valid.
+    tx_rate_ = usrp->get_tx_rate();
+    rx_rate_ = usrp->get_rx_rate();
 
-    usrp->set_rx_rate(rx_rate);
-    usrp->set_tx_rate(tx_rate);
-
-    // Pulse-to-pulse phase. Pulse k starts at sample k * prt_samps, so between pulses the
-    // carrier advances freq * prt_samps / rate cycles. For every pulse to leave with the
-    // same RF phase, that must be a whole number. Making freq an integer multiple of the
-    // sample rate guarantees it for any PRT: the carrier then completes whole cycles in
-    // every sample, so any sample is a valid start. (Being a multiple of the 10 MHz
-    // reference is not enough: 10 MHz * 1953 / 1.953125 MS/s = 9999.36 cycles.)
-    const double rate = usrp->get_tx_rate(); // the rate actually set, after coercion
-    const double best_freq = std::round(freq / rate) * rate;
+    const double rate      = tx_rate();
+    const double best_freq = tune_freq();
     std::cout << boost::format("[%s] Center frequency %.6f MHz -> %.6f MHz (%d x %.6f MS/s)")
-                 % NOW() % (freq / 1e6) % (best_freq / 1e6) % int(std::lround(best_freq / rate))
+                 % NOW() % (cfg.freq / 1e6) % (best_freq / 1e6) % int(std::lround(best_freq / rate))
                  % (rate / 1e6)
               << std::endl;
 
@@ -710,8 +760,7 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
     tune_req.dsp_freq_policy = uhd::tune_request_t::POLICY_MANUAL;
     tune_req.dsp_freq        = 0.0;
 
-    const size_t prt_samps   = std::llround(rate / prf);
-    const size_t pulse_samps = std::llround(pulse_width * rate);
+    const size_t prt_samps = this->prt_samps();
 
     // RF front end. On the N310, TX/RX is the only transmit port. Receiving on RX2 keeps
     // the receiver off the TX/RX switch. Each AD9371 shares its LO across its channel
@@ -731,8 +780,8 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
         // Below 300 MHz, set_*_freq() leaves the RF up to ~1 Hz off, differently on TX and
         // RX. Move the LOs so both land exactly on best_freq (see snap_lowband_lo). The DSP
         // shift is still 0, so the RF frequencies are the actual frequencies.
-        const double tx_actual = snap_lowband_lo(usrp, best_freq, ch, true);
-        const double rx_actual = snap_lowband_lo(usrp, best_freq, ch, false);
+        const double tx_actual = snap_lowband_lo(best_freq, ch, true);
+        const double rx_actual = snap_lowband_lo(best_freq, ch, false);
         if (verbose) {
             std::cout << boost::format("[%s] ch %u LOs: TX rfic %.6f - lowband %.6f Hz, RX rfic %.6f - lowband %.6f Hz")
                          % NOW() % ch % usrp->get_tx_lo_freq("rfic", ch) % usrp->get_tx_lo_freq("lowband", ch)
@@ -744,8 +793,8 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
         // accumulates: pulse k is off by k * (error * prt_samps / rate) cycles.
         const double cycles    = tx_actual * double(prt_samps) / rate;
         const double step_deg  = 360.0 * (cycles - std::round(cycles));
-        std::cout << boost::format("[%s] TX ch %u actual %.6f Hz, phase step %.3g deg/pulse (%.3g deg after %.0f s)")
-                     % NOW() % ch % tx_actual % step_deg % (step_deg * duration * prf) % duration
+        std::cout << boost::format("[%s] TX ch %u actual %.6f Hz, phase step %.3g deg/pulse (%.3g deg/s)")
+                     % NOW() % ch % tx_actual % step_deg % (step_deg * cfg.prf)
                   << std::endl;
 
         // For the echoes, what matters is that the RX LO matches the TX LO exactly. Then
@@ -774,13 +823,13 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
         // The driver reads the profile of channel 0 for the whole radio, and it uses the
         // profile only when the gain or frequency is set next. So set it on both channels,
         // before set_tx_gain().
-        usrp->set_tx_gain_profile(tx_amp ? "default_rf_filter_bypass_always_off" : "default", ch);
-        usrp->set_tx_gain(tx_gain, ch);
+        usrp->set_tx_gain_profile(cfg.tx_amp ? "default_rf_filter_bypass_always_off" : "default", ch);
+        usrp->set_tx_gain(cfg.tx_gain, ch);
 
         // A radar needs a fixed RX gain so echo amplitudes can be compared. The AD9371 has
         // an AGC, but the N310 driver (magnesium) never enables it and does not implement
         // set_rx_agc() (it throws). The gain set here is what the receiver uses.
-        usrp->set_rx_gain(rx_gain, ch);
+        usrp->set_rx_gain(cfg.rx_gain, ch);
     }
     for (size_t ch : {0, 1}) {
         // The gain actually set, after UHD rounds it to the steps the stages can do
@@ -798,49 +847,113 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
         }
     }
 
-    setup_gpio(usrp, start_time);
+}
 
-    // Shared time base. TX and RX run on the same device clock, so starting both at t0
-    // puts the first pulse at RX sample 0. For an external 10 MHz / PPS reference, use
-    // set_clock_source("external"), set_time_source("external") and set_time_next_pps().
-    usrp->set_clock_source("internal");
-    usrp->set_time_source("internal");
-    usrp->set_time_now(uhd::time_spec_t(0.0));
+// Picks t0 and starts the RX, TX and trigger workers.
+void transceiver::start()
+{
+    if (!threads.empty()) {
+        throw std::logic_error("transceiver: already started");
+    }
+    tx_rate(); // throws if setup() was not called
 
-    // Leave enough margin for both threads to create their streamers before t0.
-    const uhd::time_spec_t t0 = usrp->get_time_now() + uhd::time_spec_t(1.0);
+    // Leave enough margin for the threads to set up before t0: RX and TX create their
+    // streamers, and trig_worker configures the GPIO.
+    t0 = usrp->get_time_now() + uhd::time_spec_t(1.0);
     std::cout << boost::format("[%s] TX/RX start at device time %.6f s") % NOW() % t0.get_real_secs() << std::endl;
 
+    // The workers read cfg, t0 and the rates without locks. That is safe because they
+    // are all set before the threads start, and nothing changes them until stop() has
+    // joined the threads.
+    want_active = true;
+
     // spawn a thread to handle the RX stream
-    threads.emplace_back([=, &want_active]() {
-        rx_worker(usrp, args, start_time, t0, prt_samps, pulse_samps, rx_delay_samps, want_active);
-    });
+    threads.emplace_back([this]() { rx_worker(); });
     uhd::set_thread_name(&threads.back(), "rx_worker");
 
     // spawn a thread to handle the TX pulses
-    threads.emplace_back([=, &want_active, &tx_pulses]() {
-        tx_worker(usrp, args, start_time, t0, prt_samps, pulse_samps, want_active, tx_pulses);
-    });
+    threads.emplace_back([this]() { tx_worker(); });
     uhd::set_thread_name(&threads.back(), "tx_worker");
 
     // spawn a thread to drive the GPIO trigger with timed commands
-    threads.emplace_back([=, &tx_pulses]() {
-        trig_worker(usrp, start_time, t0, prt_samps, pulse_samps, tx_delay, trigger_lead, tx_pulses);
-    });
+    threads.emplace_back([this]() { trig_worker(); });
     uhd::set_thread_name(&threads.back(), "trig_worker");
+}
 
-    const int64_t secs  = int64_t(duration);
-    const int64_t usecs = int64_t((duration - double(secs)) * 1e6);
-
-    std::chrono::microseconds sleep_duration = std::chrono::seconds(secs) + std::chrono::microseconds(usecs);
-
-    // sleep for duration seconds, then set the want_active flag to false
-    std::this_thread::sleep_for(sleep_duration);
-
+// Stops the workers and waits for them. Each one prints its counters as it exits.
+// Safe to call when nothing is running.
+void transceiver::stop()
+{
     want_active = false;
     for (auto& t : threads) {
         t.join();
     }
+    threads.clear();
+}
+
+// Stops, applies a new configuration and starts again. The device stays open, and its
+// clock keeps running, so only t0 is new.
+void transceiver::reconfigure(const radar_config& config)
+{
+    stop();
+    cfg = config;
+    setup();
+    start();
+}
+
+#pragma endregion
+
+#pragma region MAIN
+
+// main
+int UHD_SAFE_MAIN(int argc, char* argv[])
+{
+    const std::string help_text =
+    "usage: trxd [OPTIONS]\n"
+    "  This program is transceiver relay to the USRP device.\n";
+
+    // The radar parameters, with their hard-coded defaults (see radar_config)
+    radar_config cfg;
+
+    // get environmental variable for USRP device args
+    const char* env_args = std::getenv("UHD_CUSTOM_ENV_ARGS");
+    if (env_args) {
+        std::cout << "Using USRP device args from UHD_CUSTOM_ENV_ARGS: " << env_args << std::endl;
+        cfg.args = std::string(env_args);
+    } else {
+        std::cout << "Using default USRP device args: " << cfg.args << std::endl;
+    }
+
+    int verbose = 0;
+    double duration = 42.0; // in seconds
+
+    // setup the program options
+    po::options_description desc("options");
+    desc.add_options()
+        ("help", "Show this help message and exit.")
+        ("verbose", po::value<int>(&verbose)->default_value(0), "Verbose output (0-2).")
+        ("args", po::value<std::string>(&cfg.args)->default_value(cfg.args), "USRP device args.")
+        ("duration", po::value<double>(&duration)->default_value(duration), "Duration of the test in seconds.")
+    ;
+    // clang-format on
+    po::variables_map vm;
+    po::store(po::parse_command_line(argc, argv, desc), vm);
+    po::notify(vm);
+
+    // print the help message
+    if (vm.count("help")) {
+        std::cout << help_text << std::endl;
+        std::cout << desc << std::endl;
+        return EXIT_SUCCESS;
+    }
+
+    transceiver trx(cfg, verbose);
+    trx.setup();
+    trx.start();
+
+    // run for duration seconds, then stop the workers
+    std::this_thread::sleep_for(std::chrono::duration<double>(duration));
+    trx.stop();
 
     // finished
     std::cout << std::endl << "Done!" << std::endl << std::endl;

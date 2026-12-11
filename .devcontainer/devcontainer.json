@@ -1,8 +1,11 @@
 {
   "name": "C Development (Ubuntu 24.04)",
   "build": { "dockerfile": "Dockerfile" },
-  // Configure container capabilities for high-performance networking
-  "runArgs": ["--network=host", "--cap-add=NET_ADMIN"],
+  // Configure container capabilities for high-performance networking.
+  // SYS_NICE and rtprio=99 let uhd::set_thread_priority_safe() switch threads to SCHED_RR:
+  // Docker's default RLIMIT_RTPRIO is 0, and /etc/security/limits.d is never applied
+  // because docker exec does not go through PAM.
+  "runArgs": ["--network=host", "--cap-add=NET_ADMIN", "--cap-add=SYS_NICE", "--ulimit", "rtprio=99"],
   // Set environment variables inside the Devcontainer to assist UHD discovery
   "containerEnv": {
     "UHD_CUSTOM_ENV_ARGS": "type=n3xx,mgmt_addr=192.168.21.109,addr=192.168.10.2,master_clock_rate=125e6"
