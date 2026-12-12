@@ -57,6 +57,15 @@ RUN apt update && \
     "export LD_LIBRARY_PATH=${UHD_ALT_PREFIX}/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" \
     > ${UHD_ALT_PREFIX}/setup.sh
 
+# Python for plot_rx.py: matplotlib from apt, blib-py (the plot theme) from PyPI.
+# Its own layer after the UHD build, so changing it does not rebuild UHD.
+# Ubuntu 24.04 marks the system Python as externally managed (PEP 668), hence
+# --break-system-packages; pip keeps apt's numpy and matplotlib, which already satisfy blib-py.
+RUN apt update && \
+    apt install -y --no-install-recommends python3-matplotlib python3-pip && \
+    rm -rf /var/lib/apt/lists/* && \
+    pip3 install --no-cache-dir --break-system-packages blib-py
+
 # RUN echo "net.core.rmem_default=33554432" >> /etc/sysctl.conf && \
 #     echo "net.core.rmem_max=33554432" >> /etc/sysctl.conf && \
 #     echo "net.core.wmem_default=33554432" >> /etc/sysctl.conf && \

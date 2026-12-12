@@ -13,11 +13,13 @@ prt_samps defaults to round(prt * rate), the same integer math trxd uses
 Usage:
     python3 plot_rx.py                      # show plots
     python3 plot_rx.py -o rx.png            # save instead of showing
+    python3 plot_rx.py -o                   # save as data/xy_YYYYMMDD_hhmmss.png
     python3 plot_rx.py --pulse 3            # A-scope of pulse 3
 """
 
 import blib
 import argparse
+import datetime
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -29,7 +31,9 @@ def main():
     parser.add_argument("file", nargs="?", default="data/rx_samples.bin", help="input file")
     parser.add_argument("--verbose", "-v", action="count", default=0, help="increase verbosity")
     parser.add_argument("--pulse", type=int, default=2, help="pulse to show in the A-scope")
-    parser.add_argument("-o", "--output", default=None, help="save figure to this file")
+    parser.add_argument("-o", "--output", nargs="?", const="", default=None,
+                        help="save figure to this file instead of showing it "
+                             "(no name: data/xy_YYYYMMDD_hhmmss.png)")
     args = parser.parse_args()
 
     # Read the header
@@ -102,7 +106,10 @@ def main():
         ax.set_ylabel("Pulse")
         fig.colorbar(im, ax=ax, label="dBFS")
 
-    if args.output:
+    if args.output is not None:
+        if not args.output:
+            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            args.output = f"data/xy_{stamp}.png"
         # Save at the figure dpi (100) and without cropping, so the PNG is 1600 x 900
         # whatever savefig.dpi or savefig.bbox the theme sets
         # (bbox_inches=None would fall back to the theme; the full figure box does not)

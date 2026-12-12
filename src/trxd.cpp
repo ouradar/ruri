@@ -72,13 +72,16 @@ public:
     double prf         = 1475.0;  // pulse repetition frequency in Hz
     double pulse_width = 80.0e-6; // transmit pulse width in seconds
 
+    // Send the TX bursts. false runs RX (and the trigger) only
+    bool tx_enable = true;
+
     // Frequency (GHz) | Maximum Output Power (dBm) when all amplifiers are enabled
     // 0.01 – 0.5      | 16
     // 0. 5 – 1        | 18
     // 1 – 4           | 18
     // 4 – 6           | 12
     bool tx_amp    = true; // keep the TX amplifier stage in the path at every gain (see setup())
-    double tx_gain = 13.0; // in dB
+    double tx_gain = 10.0; // in dB
 
     // Transmit delay. The time from a burst starting at the radio to its
     // RF appearing at the TX/RX port, mostly the DUC filter delay.
@@ -87,7 +90,7 @@ public:
 
     // RX gain, 0 to 75 dB on the N310. As with TX, the driver splits it across stages: the
     // AD9371 attenuator ("rfic"), the DSA ("dsa") and the LNA ("amp").
-    double rx_gain = 10.0; // in dB
+    double rx_gain = 20.0; // in dB
 
     // RX delay. This is the time from the start of a burst to the appearance of the first
     // signal in the RX stream. It includes the DUC delay, the analog path, and the DDC delay.
@@ -321,7 +324,7 @@ void transceiver::tx_worker() const
         throw std::runtime_error(str(boost::format("Unknown waveform: %s") % cfg.waveform));
     }
 
-    std::vector<const void*> buffs(num_channels, pulse.data()); // same waveform on each channel
+    std::vector<const void*> buffs(num_channels, pulse.data());
 
     std::atomic<bool> async_active(true);
     std::thread async_thread([&]() { tx_async_worker(tx_stream, async_active); });
@@ -376,7 +379,7 @@ void transceiver::tx_worker() const
 
 void transceiver::rx_worker() const
 {
-    const size_t period_samps = prt_samps();
+    const size_t period = prt_samps();
 
     if (cfg.verbose > 1) {
         std::cout << boost::format("[%s] Creating the RX streamer...") % NOW() << std::endl;
@@ -396,7 +399,7 @@ void transceiver::rx_worker() const
 
     if (cfg.verbose) {
         std::cout << boost::format("[%s] RX rate %f Msps, PRT %u samples, %u channels, %u spb")
-                     % NOW() % (1.0e-6 * rate) % period_samps % num_channels % spb
+                     % NOW() % (1.0e-6 * rate) % period % num_channels % spb
                   << std::endl;
     }
 
@@ -409,11 +412,11 @@ void transceiver::rx_worker() const
     const size_t delay_samps = rx_delay_samps();
     const uhd::time_spec_t t_rx = t0 + uhd::time_spec_t::from_ticks(int64_t(delay_samps), rate);
 
-    // 2D layout: num_channels x period_samps, one contiguous block, channel-major.
-    // Row c (channel c) starts at pulse[c * period_samps]. Index 0 of each row is the
+    // 2D layout: num_channels x period, one contiguous block, channel-major.
+    // Row c (channel c) starts at pulse[c * period]. Index 0 of each row is the
     // sample taken delay_samps after the burst starts, when the leakage of the pulse
     // appears (range zero).
-    std::vector<std::complex<float>> pulse(num_channels * period_samps);
+    std::vector<std::complex<float>> pulse(num_channels * period);
     std::vector<void*> buffs(num_channels);
 
     // Start streaming at t_rx, so the RX sample count (tick) since t_rx tells which pulse
@@ -449,9 +452,9 @@ void transceiver::rx_worker() const
     while (want_active) {
         // Receive straight into the pulse block, stopping at the end of the current pulse
         for (size_t c = 0; c < num_channels; c++) {
-            buffs[c] = &pulse[c * period_samps + offset];
+            buffs[c] = &pulse[c * period + offset];
         }
-        const size_t num_samps = std::min<size_t>(spb, period_samps - offset);
+        const size_t num_samps = std::min<size_t>(spb, period - offset);
 
         size_t n = 0;
         try {
@@ -486,18 +489,18 @@ void transceiver::rx_worker() const
         }
 
         // Check that these samples landed where they belong. The device time stamp of the
-        // first sample gives its tick since t_rx, and tick % period_samps is its range gate.
+        // first sample gives its tick since t_rx, and tick % period is its range gate.
         if (md.has_time_spec) {
             // to_ticks() returns a signed count. RX starts streaming at t_rx, so it is
             // never negative here.
             const int64_t tick = (md.time_spec - t_rx).to_ticks(rate);
-            const size_t  pos  = size_t(tick % period_samps);
+            const size_t pos = size_t(tick % period);
             if (pos != offset) {
                 // Out of step (after an overflow): drop this pulse and resume at the
                 // right position, so the next pulse starts cleanly at range zero.
                 complete = false;
-                offset   = (pos + n) % period_samps;
-                if (pos + n > size_t(period_samps)) {
+                offset = (pos + n) % period;
+                if (pos + n > size_t(period)) {
                     dropped_count++; // the samples crossed into the next pulse too
                 }
                 if (offset == 0) {
@@ -509,11 +512,11 @@ void transceiver::rx_worker() const
         }
 
         offset += n;
-        if (offset < size_t(period_samps)) {
+        if (offset < size_t(period)) {
             continue;
         }
 
-        // A full pulse: pulse[c * period_samps + i] is channel c, range gate i
+        // A full pulse: pulse[c * period + i] is channel c, range gate i
         offset = 0;
         if (!complete) {
             dropped_count++;
@@ -525,10 +528,15 @@ void transceiver::rx_worker() const
             if (k == 0) {
                 // write a header with the number of channels and samples per pulse
                 std::cout << boost::format("[%s] Writing %u pulses (%u x %u) to rx_samples.bin")
-                             % NOW() % max_pulses_to_write % num_channels % period_samps
+                             % NOW() % max_pulses_to_write % num_channels % period
                           << std::endl;
                 fwrite(&num_channels, sizeof(num_channels), 1, fid);
-                fwrite(&period_samps, sizeof(period_samps), 1, fid);
+                fwrite(&period, sizeof(period), 1, fid);
+            }
+            if (cfg.verbose > 1) {
+                std::cout << boost::format("[%s] RX pulse %u: time %.6f s")
+                             % NOW() % k % md.time_spec.get_real_secs()
+                          << std::endl;
             }
             fwrite(pulse.data(), sizeof(std::complex<float>), pulse.size(), fid);
             if (k + 1 == max_pulses_to_write) {
@@ -572,7 +580,7 @@ void transceiver::rx_worker() const
 // those get no trigger.
 void transceiver::trig_worker() const
 {
-    const size_t period_samps = prt_samps();
+    const size_t period = prt_samps();
 
     uhd::set_thread_priority_safe(1.0F, true);
 
@@ -602,7 +610,7 @@ void transceiver::trig_worker() const
 
     std::cout << boost::format("[%s] GPIO %s data[0] driven by timed commands (CTRL=0x%03x DDR=0x%03x)")
                      % NOW() % gpio_bank % usrp->get_gpio_attr(gpio_bank, "CTRL")
-                     % usrp->get_gpio_attr(gpio_bank, "DDR")
+                     % (usrp->get_gpio_attr(gpio_bank, "DDR") & 0xFFF)
               << std::endl;
 
     const double rate = tx_rate();
@@ -623,7 +631,7 @@ void transceiver::trig_worker() const
 
     uint64_t k = 0, late = 0;
     while (want_active) {
-        const uint64_t tick     = k * period_samps;
+        const uint64_t tick     = k * period;
         const auto host_at_rise = host_at_t0 + to_host(double(tick) / rate + rise);
         std::this_thread::sleep_until(host_at_rise - max_lead);
 
@@ -775,7 +783,7 @@ void transceiver::setup()
     tune_req.dsp_freq_policy = uhd::tune_request_t::POLICY_MANUAL;
     tune_req.dsp_freq        = 0.0;
 
-    const size_t period_samps = prt_samps();
+    const size_t period = prt_samps();
 
     // RF front end. On the N310, TX/RX is the only transmit port. Receiving on RX2 keeps
     // the receiver off the TX/RX switch. Each AD9371 shares its LO across its channel
@@ -805,9 +813,9 @@ void transceiver::setup()
         }
 
         // The synthesizer may land slightly off the requested frequency. Any error
-        // accumulates: pulse k is off by k * (error * period_samps / rate) cycles.
-        const double cycles    = tx_actual * double(period_samps) / rate;
-        const double step_deg  = 360.0 * (cycles - std::round(cycles));
+        // accumulates: pulse k is off by k * (error * period / rate) cycles.
+        const double cycles   = tx_actual * double(period) / rate;
+        const double step_deg = 360.0 * (cycles - std::round(cycles));
         std::cout << boost::format("[%s] TX ch %u actual %.6f Hz, phase step %.3g deg/pulse (%.3g deg/s)")
                      % NOW() % ch % tx_actual % step_deg % (step_deg * cfg.prf)
                   << std::endl;
@@ -818,7 +826,7 @@ void transceiver::setup()
         if (std::abs(rx_actual - tx_actual) > 1e-3) {
             std::cerr << boost::format("[%s] WARNING: ch %u RX %.6f Hz != TX %.6f Hz, echo phase drifts %.3g deg/pulse")
                          % NOW() % ch % rx_actual % tx_actual
-                         % (360.0 * (rx_actual - tx_actual) * double(period_samps) / rate)
+                         % (360.0 * (rx_actual - tx_actual) * double(period) / rate)
                       << std::endl;
         }
 
@@ -892,8 +900,12 @@ void transceiver::start()
     uhd::set_thread_name(&threads.back(), "rx_worker");
 
     // spawn a thread to handle the TX pulses
-    threads.emplace_back([this]() { tx_worker(); });
-    uhd::set_thread_name(&threads.back(), "tx_worker");
+    if (cfg.tx_enable) {
+        threads.emplace_back([this]() { tx_worker(); });
+        uhd::set_thread_name(&threads.back(), "tx_worker");
+    } else {
+        std::cout << boost::format("[%s] TX disabled (--no-tx): RX and trigger only") % NOW() << std::endl;
+    }
 
     // spawn a thread to drive the GPIO trigger with timed commands
     threads.emplace_back([this]() { trig_worker(); });
@@ -950,6 +962,7 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
         ("verbose", po::value<int>(&cfg.verbose)->default_value(0), "Verbose output (0-2).")
         ("args", po::value<std::string>(&cfg.args)->default_value(cfg.args), "USRP device args.")
         ("duration", po::value<double>(&duration)->default_value(42.0), "Duration of the test in seconds.")
+        ("no-tx", "Do not transmit: run RX and the trigger only.")
     ;
     // clang-format on
     po::variables_map vm;
@@ -962,6 +975,7 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
         std::cout << desc << std::endl;
         return EXIT_SUCCESS;
     }
+    cfg.tx_enable = !vm.count("no-tx");
 
     transceiver trx(cfg);
     trx.setup();
