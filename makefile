@@ -29,7 +29,7 @@ LDFLAGS := -L$(UHD_PREFIX)/lib -Wl,-rpath,$(UHD_PREFIX)/lib $(LDFLAGS)
 endif
 
 C_PROGS = rx_samples_c tx_samples_c playground_c
-CPP_PROGS = benchmark_rate trxd gpio_pulse gpio
+CPP_PROGS = benchmark_rate trxd
 
 all: showinfo $(C_PROGS) $(CPP_PROGS)
 

@@ -12,8 +12,10 @@
 #include <cstdint>
 #include <complex>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -102,6 +104,11 @@ public:
 
     // Transmit waveform name
     std::string waveform = "lfm";
+
+    // Health monitoring (see monitor_sensors()): how often to read the sensors, and the
+    // motherboard temperature above which to warn.
+    double sensor_interval = 5.0;  // in seconds
+    double temp_limit      = 70.0; // in deg C
 };
 
 #pragma endregion
@@ -166,6 +173,7 @@ private:
     void trig_worker() const;
 
     double snap_lowband_lo(double freq, size_t ch, bool tx) const;
+    void monitor_sensors() const;
 
     static double checked_rate(double rate)
     {
@@ -354,7 +362,11 @@ void transceiver::tx_worker() const
         std::this_thread::sleep_until(host_at_pulse - max_lead);
 
         md.time_spec = t0 + uhd::time_spec_t::from_ticks(tick, rate);
-        const size_t sent = tx_stream->send(buffs, burst, md, 1.0);
+        if (!cfg.tx_enable) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
+        const size_t sent = tx_stream->send(buffs, burst, md, 0.1);
         if (sent != burst) {
             std::cerr << boost::format("[%s] TX send timed out on pulse %u (%u of %u samples)")
                          % NOW() % k % sent % burst
@@ -717,6 +729,117 @@ double transceiver::snap_lowband_lo(const double freq, const size_t ch, const bo
 
 #pragma endregion
 
+#pragma region SENSORS
+
+// Watches the device's health sensors while the workers run. It reads them right away,
+// then every cfg.sensor_interval seconds. With verbose it prints every reading. Otherwise
+// it prints only warnings: the reference or an LO of channel 0 or 1 not locked, the
+// motherboard temperature above cfg.temp_limit, or a failed read.
+//
+// UHD exposes a device's monitoring points as named "sensors":
+//   get_mboard_sensor_names() / get_mboard_sensor(name)        motherboard
+//   get_tx_sensor_names(ch)   / get_tx_sensor(name, ch)        TX front end
+//   get_rx_sensor_names(ch)   / get_rx_sensor(name, ch)        RX front end
+// Each returns a uhd::sensor_value_t (name, value, unit), read with to_bool(), to_real()
+// or to_pp_string(). The names differ between devices, so look them up instead of
+// assuming them. On the N310 with UHD 4.9:
+//   motherboard  "ref_locked"         clock chip locked to the 10 MHz reference
+//                "temp"               temperature, deg C
+//                "fan"                fan speed, rpm
+//                "gps_locked", "gps_time", ...
+//   TX / RX      "lowband_lo_locked"  ADF4351, used below 300 MHz only
+//                "ad9371_lo_locked"   AD9371
+//                "lo_locked"          every LO the current frequency uses (it prints as
+//                                     "all_los"; the name to look up is "lo_locked"). Use this one:
+//                                     the ADF4351 reports unlocked when it is not in use
+//                                     (at 300 MHz and up, or on a radio never tuned low).
+void transceiver::monitor_sensors() const
+{
+    const auto has = [](const std::vector<std::string>& names, const std::string& name) {
+        return std::find(names.begin(), names.end(), name) != names.end();
+    };
+
+    // Look up the names once: each get_*_sensor_names() is also an RPC call.
+    const auto mb_names = usrp->get_mboard_sensor_names();
+    const bool has_temp = has(mb_names, "temp");
+    const bool has_fan  = has(mb_names, "fan");
+
+    // Lock indicators to check: a label and a function that reads it.
+    struct lock_sensor {
+        std::string name;
+        std::function<uhd::sensor_value_t()> read;
+    };
+    std::vector<lock_sensor> locks;
+    if (has(mb_names, "ref_locked")) {
+        locks.push_back({"mboard ref_locked", [this] { return usrp->get_mboard_sensor("ref_locked"); }});
+    }
+    for (size_t ch : {0, 1}) {
+        if (has(usrp->get_tx_sensor_names(ch), "lo_locked")) {
+            locks.push_back({str(boost::format("TX ch %u lo_locked") % ch),
+                             [this, ch] { return usrp->get_tx_sensor("lo_locked", ch); }});
+        }
+        if (has(usrp->get_rx_sensor_names(ch), "lo_locked")) {
+            locks.push_back({str(boost::format("RX ch %u lo_locked") % ch),
+                             [this, ch] { return usrp->get_rx_sensor("lo_locked", ch); }});
+        }
+    }
+    if (cfg.verbose) {
+        std::cout << boost::format("[%s] Monitoring %u lock sensors%s every %.1f s")
+                     % NOW() % locks.size() % (has_temp ? " and the temperature" : "")
+                     % cfg.sensor_interval
+                  << std::endl;
+    }
+
+    const auto interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double>(cfg.sensor_interval));
+    auto next = std::chrono::steady_clock::now();
+    size_t probes = 0, warnings = 0;
+
+    while (want_active) {
+        // Sleep in short steps so that stop() does not wait up to a whole interval.
+        if (std::chrono::steady_clock::now() < next) {
+            std::this_thread::sleep_for(100ms);
+            continue;
+        }
+        next += interval;
+        probes++;
+
+        // A read can fail (for example if the network to MPM hiccups). Report it and try
+        // again at the next interval instead of ending the thread.
+        try {
+            if (has_temp) {
+                const double temp = usrp->get_mboard_sensor("temp").to_real();
+                const double fan  = has_fan ? usrp->get_mboard_sensor("fan").to_real() : 0.0;
+                if (temp > cfg.temp_limit) {
+                    warnings++;
+                    std::cerr << boost::format("[%s] WARNING: device temperature %.1f C is above %.1f C (fan %.0f rpm)")
+                                 % NOW() % temp % cfg.temp_limit % fan
+                              << std::endl;
+                } else if (cfg.verbose) {
+                    std::cout << boost::format("[%s] Device temperature %.1f C, fan %.0f rpm") % NOW() % temp % fan
+                              << std::endl;
+                }
+            }
+            for (const auto& s : locks) {
+                const bool locked = s.read().to_bool();
+                if (!locked) {
+                    warnings++;
+                    std::cerr << boost::format("[%s] WARNING: %s: NOT LOCKED") % NOW() % s.name << std::endl;
+                } else if (cfg.verbose > 1) {
+                    std::cout << boost::format("[%s] %s: locked") % NOW() % s.name << std::endl;
+                }
+            }
+        } catch (const std::exception& e) {
+            warnings++;
+            std::cerr << boost::format("[%s] WARNING: sensor read failed: %s") % NOW() % e.what() << std::endl;
+        }
+    }
+
+    std::cout << boost::format("[%s] Sensors probed %u times, %u warnings") % NOW() % probes % warnings << std::endl;
+}
+
+#pragma endregion
+
 #pragma region SETUP
 
 // Opens the device. The clock and time source are set here, once: they do not depend on
@@ -724,12 +847,10 @@ double transceiver::snap_lowband_lo(const double freq, const size_t ch, const bo
 // clocks, which is best done before anything is tuned.
 transceiver::transceiver(const radar_config& config) : cfg(config)
 {
-    if (config.verbose) {
-        std::cout << boost::format("[%s] Creating the USRP device with: %s...") % NOW() % cfg.args << std::endl;
-    }
     usrp = uhd::usrp::multi_usrp::make(cfg.args);
 
-    if (config.verbose) {
+    // Show details of the device and its daughterboards.
+    if (config.verbose > 1) {
         std::cout << boost::format("Using Device: %s") % usrp->get_pp_string() << std::endl;
     }
 
@@ -738,7 +859,9 @@ transceiver::transceiver(const radar_config& config) : cfg(config)
     // set_clock_source("external"), set_time_source("external") and set_time_next_pps().
     usrp->set_clock_source("internal");
     usrp->set_time_source("internal");
-    std::cout << boost::format("[%s] Setting device timestamp to 0...") % NOW() << std::endl;
+    if (config.verbose) {
+        std::cout << boost::format("[%s] Setting device timestamp to 0...") % NOW() << std::endl;
+    }
     usrp->set_time_now(uhd::time_spec_t(0.0));
 }
 
@@ -853,27 +976,19 @@ void transceiver::setup()
         // an AGC, but the N310 driver (magnesium) never enables it and does not implement
         // set_rx_agc() (it throws). The gain set here is what the receiver uses.
         usrp->set_rx_gain(cfg.rx_gain, ch);
-    }
-    for (size_t ch : {0, 1}) {
+
         // The gain actually set, after UHD rounds it to the steps the stages can do
         if (cfg.verbose) {
             std::cout << boost::format("[%s] RX ch %u: %.6f MHz, %.1f dB (range %.1f to %.1f dB)")
                         % NOW() % ch % (usrp->get_rx_freq(ch) / 1e6) % usrp->get_rx_gain(ch)
                         % usrp->get_rx_gain_range(ch).start() % usrp->get_rx_gain_range(ch).stop()
                     << std::endl;
-        }
-        const auto names = usrp->get_tx_sensor_names(ch);
-        if (std::find(names.begin(), names.end(), "lo_locked") != names.end()) {
-            const bool locked = usrp->get_tx_sensor("lo_locked", ch).to_bool();
-            if (cfg.verbose) {
-                std::cout << boost::format("[%s] TX ch %u: %.6f MHz, %.1f dB, gain profile %s, LO %s")
-                             % NOW() % ch % (usrp->get_tx_freq(ch) / 1e6) % usrp->get_tx_gain(ch)
-                             % usrp->get_tx_gain_profile(ch) % (locked ? "locked" : "NOT LOCKED")
-                          << std::endl;
-            }
+            std::cout << boost::format("[%s] TX ch %u: %.6f MHz, %.1f dB, gain profile %s")
+                         % NOW() % ch % (usrp->get_tx_freq(ch) / 1e6) % usrp->get_tx_gain(ch)
+                         % usrp->get_tx_gain_profile(ch)
+                      << std::endl;
         }
     }
-
 }
 
 // Picks t0 and starts the RX, TX and trigger workers.
@@ -900,16 +1015,16 @@ void transceiver::start()
     uhd::set_thread_name(&threads.back(), "rx_worker");
 
     // spawn a thread to handle the TX pulses
-    if (cfg.tx_enable) {
-        threads.emplace_back([this]() { tx_worker(); });
-        uhd::set_thread_name(&threads.back(), "tx_worker");
-    } else {
-        std::cout << boost::format("[%s] TX disabled (--no-tx): RX and trigger only") % NOW() << std::endl;
-    }
+    threads.emplace_back([this]() { tx_worker(); });
+    uhd::set_thread_name(&threads.back(), "tx_worker");
 
     // spawn a thread to drive the GPIO trigger with timed commands
     threads.emplace_back([this]() { trig_worker(); });
     uhd::set_thread_name(&threads.back(), "trig_worker");
+
+    // spawn a thread to watch the device's health sensors
+    threads.emplace_back([this]() { monitor_sensors(); });
+    uhd::set_thread_name(&threads.back(), "monitor");
 }
 
 // Stops the workers and waits for them. Each one prints its counters as it exits.
