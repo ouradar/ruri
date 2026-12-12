@@ -62,3 +62,4 @@ tx_samples_c
 playground_c
 trxd
 gpio_pulse
+build/

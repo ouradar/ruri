@@ -3,7 +3,7 @@ MACHINE := $(shell uname -m)
 KERNEL_VER := $(shell uname -v)
 CPUS := $(shell (nproc --all || sysctl -n hw.ncpu) 2>/dev/null || echo 1)
 BRANCH := $(shell git rev-parse --abbrev-ref HEAD)
-VERSION := 0.1
+VERSION := $(shell sed -n 's/^\#define TRXD_VERSION "\(.*\)"/\1/p' include/version.hpp)
 
 CC = gcc
 CFLAGS = -O2
@@ -28,15 +28,25 @@ CPPFLAGS := -I$(UHD_PREFIX)/include $(CPPFLAGS)
 LDFLAGS := -L$(UHD_PREFIX)/lib -Wl,-rpath,$(UHD_PREFIX)/lib $(LDFLAGS)
 endif
 
-C_PROGS = rx_samples_c tx_samples_c playground_c
-CPP_PROGS = benchmark_rate trxd
+C_PROGS =
+CPP_PROGS = trxd
 
-all: showinfo $(C_PROGS) $(CPP_PROGS)
+# UHD's examples, kept for reference. Sources and binaries are both in examples/.
+EXAMPLE_C_PROGS = examples/rx_samples_c examples/tx_samples_c
+EXAMPLE_CPP_PROGS = examples/benchmark_rate
+EXAMPLES = $(EXAMPLE_C_PROGS) $(EXAMPLE_CPP_PROGS)
+
+.PHONY: all examples clean showinfo
+
+all: showinfo $(C_PROGS) $(CPP_PROGS) $(EXAMPLES)
+
+examples: $(EXAMPLES)
 
 clean:
 	@echo "\033[38;5;203mCleaning...\033[0m"
-	@echo "\033[38;5;203mRemoving $(C_PROGS) $(CPP_PROGS)\033[0m"
-	@rm -f $(C_PROGS) $(CPP_PROGS)
+	@echo "\033[38;5;203mRemoving $(C_PROGS) $(CPP_PROGS) $(EXAMPLES)\033[0m"
+	@rm -f $(C_PROGS) $(CPP_PROGS) $(EXAMPLES)
+	@rm -rf build
 
 showinfo:
 	@echo $(EFLAG) "\033[0m\
@@ -51,12 +61,32 @@ showinfo:
 	UHD_PREFIX = \033[38;5;141m$(or $(UHD_PREFIX),system)\033[0m\n\
 	C_PROGS = \033[38;5;45m$(C_PROGS)\033[0m\n\
 	CPP_PROGS = \033[38;5;45m$(CPP_PROGS)\033[0m\n\
+	EXAMPLES = \033[38;5;45m$(EXAMPLES)\033[0m\n\
 	"
 
 $(C_PROGS): %: src/%.c
 	@echo "\033[38;5;45m$@\033[0m"
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
-$(CPP_PROGS): %: src/%.cpp
+# trxd is built from several sources. Each compiles to build/<name>.o; -MMD -MP also
+# writes build/<name>.d, which lists the headers the object depends on, so editing a
+# header in include/ recompiles the sources that use it.
+TRXD_OBJS = $(addprefix build/,trxd.o config.o transceiver.o messenger.o)
+
+trxd: $(TRXD_OBJS)
+	@echo "\033[38;5;45m$@\033[0m"
+	$(CPP) -o $@ $^ $(LDFLAGS)
+
+build/%.o: src/%.cpp
+	@mkdir -p build
+	$(CPP) $(CPPFLAGS) -MMD -MP -c -o $@ $<
+
+-include $(TRXD_OBJS:.o=.d)
+
+$(EXAMPLE_C_PROGS): examples/%: examples/%.c
+	@echo "\033[38;5;45m$@\033[0m"
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+
+$(EXAMPLE_CPP_PROGS): examples/%: examples/%.cpp
 	@echo "\033[38;5;45m$@\033[0m"
 	$(CPP) $(CPPFLAGS) -o $@ $< $(LDFLAGS)
